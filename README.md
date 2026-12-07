@@ -4,6 +4,10 @@ Soroban smart contracts (Rust) for the wintrader perpetual DEX, plus the
 generated TypeScript bindings and protocol TS libraries that the rest of the
 system consumes from npm.
 
+> **Not audited.** An audit is in progress. The mainnet soft launch runs these
+> contracts with small limits; anyone who trades or deposits does so at their
+> own risk. See [`docs/plan/mainnet-softlaunch.md`](docs/plan/mainnet-softlaunch.md).
+
 This is one of four repos:
 
 - **contracts** (this repo) — contracts + publishes `@win-trader/{bindings,config,protocol-math,protocol-clients}`

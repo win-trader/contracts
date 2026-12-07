@@ -50,6 +50,20 @@ Operating requirements:
 - Registered market symbols must match the tickers the publishers push
   (`BTCUSD`, `ETHUSD`, `XLMUSD`).
 
+**No temporal bound.** The deviation gate compares the sources with each
+other, never with an earlier price: there is no TWAP and no limit on the move
+between consecutive prices. If both sources move together (both exchanges
+are manipulated, or both publisher keys are compromised), the protocol
+accepts the price. A halt on extreme moves was tested and dropped, because
+real large moves happen and a halt would stop the protocol when traders most
+need it. Until this is addressed, exposure is bounded by the deployment's
+limits: the open-interest caps and the ADL and hard-cap payout limits
+(`docs/plan/mainnet-softlaunch.md`). Planned, in order of
+preference: a third-party provider (in discussion with DIA and RedStone);
+otherwise more exchange publishers, so the median is a true median (the feed
+takes up to five); and a wide bound on the move between consecutive prices
+that real markets do not reach.
+
 ### K-2. Upgrade authority can replace any contract's code (T-03)
 
 The UPGRADER role proposes and executes WASM upgrades for every contract
