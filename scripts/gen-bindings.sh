@@ -40,7 +40,7 @@ done
 cat > "$BIND_OUT/package.json" <<'EOF'
 {
   "name": "@win-trader/bindings",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "exports": {
     "./vault": "./vault/dist/index.js",

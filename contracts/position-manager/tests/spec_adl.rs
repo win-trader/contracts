@@ -82,8 +82,7 @@ fn adl_removes_a_profitable_position_and_charges_no_closing_fee() {
 
     // §9.13 — the waterfall without a closing fee.
     let expected = pos.stored_collateral + raw + fees.funding_received
-        - fees.funding_paid_to_receivers
-        - fees.funding_paid_to_lps
+        - fees.funding_paid
         - fees.borrow
         - defaults::KEEPER_REWARD;
     assert_eq!(

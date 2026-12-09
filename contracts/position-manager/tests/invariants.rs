@@ -9,17 +9,22 @@
 //!   and action by action;
 //! - §9.7: every market-side aggregate and the ledger's risk total and
 //!   position count equal the sum over the live positions;
+//! - §2.3.2: the share price is within its stated bounds of a valuation
+//!   that walks every position, through liquidations, ADL and the hard cap;
 //! - the request router holds exactly the escrow of its pending requests plus
 //!   the payouts it is holding.
 //!
 //! A failure prints the seed and step, so it reproduces exactly.
 
+mod lp_oracle;
 mod spec_harness;
 
 use spec_harness::*;
 
+use core::cell::Cell;
+
 use shared::constants::ROLE_PROTOCOL;
-use shared::{defaults, ActionOutcome, LpRequestKind, LpRequestStatus};
+use shared::{defaults, ActionOutcome, LpRequestKind, LpRequestStatus, RiskState};
 use soroban_sdk::{testutils::Address as _, Address, Symbol};
 
 const SEEDS: [u64; 6] = [
@@ -50,6 +55,8 @@ struct Walk<'a> {
     /// Every action id created; pending-ness is re-read from the contract.
     actions: Vec<u64>,
     lp_requests: Vec<u64>,
+    /// Steps on which a side was in `HardCap` when the share price was checked.
+    hard_cap_checks: Cell<u32>,
 }
 
 impl Walk<'_> {
@@ -103,6 +110,7 @@ impl Walk<'_> {
         }
         assert_eq!(s.total_risk_units, total_risk, "{at}: ledger risk units");
         assert_eq!(s.open_position_count, live.len() as u64, "{at}: open position count");
+        lp_oracle::assert_snapshot_sums(&c, &p.market, &live, at);
 
         // The router holds exactly its pending escrow plus held payouts.
         let r = p.router_client();
@@ -121,6 +129,36 @@ impl Walk<'_> {
         }
         assert_eq!(p.cash(&p.router), assets, "{at}: router asset escrow");
         assert_eq!(p.shares(&p.router), shares, "{at}: router share escrow");
+
+        self.check_share_price(&live, at);
+    }
+
+    /// §2.3.2 — the figure an LP request would settle on, against a walk
+    /// over every position. Checkpoints the market, as a keeper may at any time.
+    fn check_share_price(&self, live: &[u64], at: &str) {
+        let p = self.p;
+        let c = p.pm();
+        let feed = shared::PriceFeedClient::new(&p.env, &p.feed);
+        let Some(last) = feed.lastprice(&shared::Asset::Other(p.market.clone())) else {
+            return;
+        };
+        p.publish(last.price);
+        c.update_indices(&p.keeper, &p.market);
+        let Ok(Ok(settles_on)) = c.try_prepare_lp_snapshot(&p.vault, &p.physical()) else {
+            return;
+        };
+        assert_eq!(
+            p.snapshot().vault_nav,
+            settles_on.vault_nav,
+            "{at}: the view agrees with the settlement figure once state is current"
+        );
+        let market = c.get_market(&p.market);
+        if [market.long.risk_state, market.short.risk_state].contains(&RiskState::HardCap) {
+            self.hard_cap_checks.set(self.hard_cap_checks.get() + 1);
+        }
+        let truth =
+            lp_oracle::exact(&c, &p.market, settles_on.cash_lp_equity, last.price, p.now(), live);
+        lp_oracle::assert_within_stated_bounds(settles_on.vault_nav, &truth, at);
     }
 
     fn open(&mut self, r: u32, price: i128, limit: bool) {
@@ -251,6 +289,7 @@ impl Walk<'_> {
             rc.try_request_deposit(&lp, &usd(5_000 + (r % 4) as i128 * 5_000))
         } else {
             let shares = p.shares(&lp) / 2;
+            p.mint(&lp, defaults::global_config().keeper_rewards.lp_resolve);
             rc.try_request_withdrawal(&lp, &shares)
         };
         if let Ok(Ok(id)) = request {
@@ -285,8 +324,10 @@ impl Walk<'_> {
     }
 }
 
-fn walk(seed: u64) {
-    let p = Protocol::new();
+/// Returns the number of steps that checked the share price with a side in
+/// `HardCap`.
+fn walk(seed: u64, lp_seed: i128) -> u32 {
+    let p = Protocol::with_lp_seed(lp_seed);
     config_manager::ConfigManagerClient::new(&p.env, &p.config_manager).grant_role(
         &p.admin,
         &Symbol::new(&p.env, ROLE_PROTOCOL),
@@ -297,7 +338,7 @@ fn walk(seed: u64) {
     for who in traders.iter().chain(lps.iter()) {
         p.mint(who, usd(1_000_000));
     }
-    let mut w = Walk { p: &p, traders, lps, max_position_id: 0, actions: Vec::new(), lp_requests: Vec::new() };
+    let mut w = Walk { p: &p, traders, lps, max_position_id: 0, actions: Vec::new(), lp_requests: Vec::new(), hard_cap_checks: Cell::new(0) };
 
     let mut state = seed;
     let mut next = move || {
@@ -355,13 +396,22 @@ fn walk(seed: u64) {
     let lp_settled = w.lp_requests.iter().filter(|id| r.get_request(id).status == LpRequestStatus::Settled).count();
     assert!(w.max_position_id >= 8, "seed {seed:#x}: only {} positions opened", w.max_position_id);
     assert!(lp_settled >= 3, "seed {seed:#x}: only {lp_settled} LP requests settled");
+    w.hard_cap_checks.get()
 }
 
 #[test]
 fn accounting_reconciles_after_every_step_of_every_seed() {
     for seed in SEEDS {
-        walk(seed);
+        walk(seed, LP_SEED);
     }
+}
+
+/// The same walk over a vault small enough for the same trades to drive
+/// sides into ADL and the hard cap, where §2.3.2 case 4 applies.
+#[test]
+fn accounting_reconciles_through_the_hard_cap() {
+    let hard_cap_checks: u32 = SEEDS.iter().map(|seed| walk(*seed, usd(80_000))).sum();
+    assert!(hard_cap_checks >= 20, "only {hard_cap_checks} steps reached the hard cap");
 }
 
 /// Opening and closing at an unchanged price can only cost the trader:

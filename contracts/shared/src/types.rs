@@ -12,10 +12,8 @@ pub struct Position {
     pub stored_collateral: i128,
     pub risk_units: i128,
     pub borrow_index_snapshot: i128,
-    pub stored_minimum_borrow_fee: i128,
-    pub receiver_payer_index_snapshot: i128,
-    pub lp_payer_index_snapshot: i128,
-    pub receiver_index_snapshot: i128,
+    pub funding_paid_snapshot: i128,
+    pub funding_earned_snapshot: i128,
     pub opened_at: u64,
     pub pending_mutation_action_id: Option<u64>,
     pub take_profit: Trigger,
@@ -193,6 +191,12 @@ pub struct MarketSide {
     pub base_exposure: i128,
     pub stored_collateral_total: i128,
     pub risk_units: i128,
+    /// Sum over the side's positions of `size * funding_paid_snapshot`.
+    /// `size_open_interest * pays_index` less this is the funding the side
+    /// has accrued and not yet paid (spec §4.4).
+    pub funding_snapshot_sum: i128,
+    /// Sum over the side's positions of `risk_units * borrow_index_snapshot`.
+    pub borrow_snapshot_sum: i128,
     pub risk_state: RiskState,
     pub hard_cap_payout_factor: i128,
     pub hard_cap_reference_pnl: i128,
@@ -205,6 +209,8 @@ impl MarketSide {
             base_exposure: 0,
             stored_collateral_total: 0,
             risk_units: 0,
+            funding_snapshot_sum: 0,
+            borrow_snapshot_sum: 0,
             risk_state: RiskState::Normal,
             hard_cap_payout_factor: crate::constants::INDEX_PRECISION,
             hard_cap_reference_pnl: 0,
@@ -230,10 +236,8 @@ pub enum PayerSide {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketConfig {
     pub open_fee_bps: u32,
-    pub close_size_fee_bps: u32,
     pub close_pnl_fee_bps: u32,
     pub max_funding_rate_bps_day: i128,
-    pub instant_weight_bps: u32,
     pub market_risk_factor_bps: u32,
     pub initial_margin_bps: u32,
     pub maintenance_margin_bps: u32,
@@ -270,8 +274,6 @@ pub struct GlobalConfig {
     pub min_position_lifetime: u64,
     pub max_order_lifetime_seconds: u64,
     pub max_market_order_lifetime: u64,
-    pub min_borrow_fee_seconds: u64,
-    pub funding_half_life_seconds: u64,
     pub max_price_age_seconds: u64,
     pub risk_capacity_limit_bps: u32,
     pub base_borrow_rate_bps_day: i128,
@@ -298,36 +300,15 @@ pub struct LpConfig {
 pub struct Market {
     pub long: MarketSide,
     pub short: MarketSide,
-    pub receiver_backed_index_long: i128,
-    pub receiver_backed_index_short: i128,
-    pub lp_backed_index_long: i128,
-    pub lp_backed_index_short: i128,
-    pub receiver_index_long: i128,
-    pub receiver_index_short: i128,
+    /// Cumulative funding per unit of size paid by longs and earned by shorts.
+    pub long_pays_index: i128,
+    /// Cumulative funding per unit of size paid by shorts and earned by longs.
+    pub short_pays_index: i128,
     pub current_payer_side: PayerSide,
     pub current_payer_rate: i128,
-    pub skew_ema: i128,
     pub last_funding_checkpoint: u64,
-    pub long_payer_remainders: RemainderGroup,
-    pub short_payer_remainders: RemainderGroup,
     pub pending_receiver_funding: i128,
     pub config: MarketConfig,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Default)]
-pub struct RemainderGroup {
-    pub receiver_payer_remainder: i128,
-    pub lp_payer_remainder: i128,
-    pub receiver_liability_remainder: i128,
-    pub distribution_remainder: i128,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct FundingIndices {
-    pub receiver_backed_payer: i128,
-    pub lp_backed_payer: i128,
-    pub receiver: i128,
 }
 
 impl Market {
@@ -335,18 +316,11 @@ impl Market {
         Market {
             long: MarketSide::new(),
             short: MarketSide::new(),
-            receiver_backed_index_long: 0,
-            receiver_backed_index_short: 0,
-            lp_backed_index_long: 0,
-            lp_backed_index_short: 0,
-            receiver_index_long: 0,
-            receiver_index_short: 0,
+            long_pays_index: 0,
+            short_pays_index: 0,
             current_payer_side: PayerSide::None,
             current_payer_rate: 0,
-            skew_ema: 0,
             last_funding_checkpoint: now,
-            long_payer_remainders: RemainderGroup::default(),
-            short_payer_remainders: RemainderGroup::default(),
             pending_receiver_funding: 0,
             config,
         }
@@ -367,38 +341,6 @@ impl Market {
             &mut self.short
         }
     }
-
-    pub fn payer_remainders(&self, long_pays: bool) -> &RemainderGroup {
-        if long_pays {
-            &self.long_payer_remainders
-        } else {
-            &self.short_payer_remainders
-        }
-    }
-
-    pub fn payer_remainders_mut(&mut self, long_pays: bool) -> &mut RemainderGroup {
-        if long_pays {
-            &mut self.long_payer_remainders
-        } else {
-            &mut self.short_payer_remainders
-        }
-    }
-
-    pub fn funding_indices(&self, is_long: bool) -> FundingIndices {
-        if is_long {
-            FundingIndices {
-                receiver_backed_payer: self.receiver_backed_index_long,
-                lp_backed_payer: self.lp_backed_index_long,
-                receiver: self.receiver_index_long,
-            }
-        } else {
-            FundingIndices {
-                receiver_backed_payer: self.receiver_backed_index_short,
-                lp_backed_payer: self.lp_backed_index_short,
-                receiver: self.receiver_index_short,
-            }
-        }
-    }
 }
 
 #[contracttype]
@@ -410,6 +352,9 @@ pub struct AccountingSnapshot {
     pub cash_shortfall: i128,
     pub required_risk_backing: i128,
     pub free_lp_capital: i128,
+    /// What all LP shares are worth: cash LP equity plus what every open
+    /// position would hand over, less what it would be paid, if it settled
+    /// now. Prices deposits and withdrawals alike (spec §2.3).
     pub vault_nav: i128,
     pub total_risk_units: i128,
     pub open_position_count: u64,
@@ -466,8 +411,7 @@ pub struct SettlementResult {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingFeesView {
-    pub funding_paid_to_receivers: i128,
-    pub funding_paid_to_lps: i128,
+    pub funding_paid: i128,
     pub funding_received: i128,
     pub borrow: i128,
 }

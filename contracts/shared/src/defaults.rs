@@ -4,8 +4,6 @@ pub const MIN_COLLATERAL: i128 = 10_000_000;
 pub const MIN_POSITION_LIFETIME: u64 = 60;
 pub const MAX_ORDER_LIFETIME_SECONDS: u64 = 604_800;
 pub const MAX_MARKET_ORDER_LIFETIME: u64 = 300;
-pub const MIN_BORROW_FEE_SECONDS: u64 = 900;
-pub const FUNDING_HALF_LIFE_SECONDS: u64 = 43_200;
 pub const MAX_PRICE_AGE_SECONDS: u64 = 60;
 pub const RISK_CAPACITY_LIMIT_BPS: u32 = 8_500;
 pub const BASE_BORROW_RATE_BPS_DAY: i128 = 25;
@@ -26,10 +24,8 @@ pub const LP_REQUEST_DELAY_PRODUCTION: u64 = 86_400;
 pub const KEEPER_REWARD: i128 = 2_500_000;
 
 pub const OPEN_FEE_BPS: u32 = 0;
-pub const CLOSE_SIZE_FEE_BPS: u32 = 5;
 pub const CLOSE_PNL_FEE_BPS: u32 = 1_000;
 pub const MAX_FUNDING_RATE_BPS_DAY: i128 = 80;
-pub const INSTANT_WEIGHT_BPS: u32 = 3_000;
 pub const MARKET_RISK_FACTOR_BPS: u32 = 1_000;
 pub const INITIAL_MARGIN_BPS: u32 = 500;
 pub const MAINTENANCE_MARGIN_BPS: u32 = 250;
@@ -64,8 +60,6 @@ pub fn global_config() -> GlobalConfig {
         min_position_lifetime: MIN_POSITION_LIFETIME,
         max_order_lifetime_seconds: MAX_ORDER_LIFETIME_SECONDS,
         max_market_order_lifetime: MAX_MARKET_ORDER_LIFETIME,
-        min_borrow_fee_seconds: MIN_BORROW_FEE_SECONDS,
-        funding_half_life_seconds: FUNDING_HALF_LIFE_SECONDS,
         max_price_age_seconds: MAX_PRICE_AGE_SECONDS,
         risk_capacity_limit_bps: RISK_CAPACITY_LIMIT_BPS,
         base_borrow_rate_bps_day: BASE_BORROW_RATE_BPS_DAY,
@@ -83,10 +77,8 @@ pub fn global_config() -> GlobalConfig {
 pub fn market_config() -> MarketConfig {
     MarketConfig {
         open_fee_bps: OPEN_FEE_BPS,
-        close_size_fee_bps: CLOSE_SIZE_FEE_BPS,
         close_pnl_fee_bps: CLOSE_PNL_FEE_BPS,
         max_funding_rate_bps_day: MAX_FUNDING_RATE_BPS_DAY,
-        instant_weight_bps: INSTANT_WEIGHT_BPS,
         market_risk_factor_bps: MARKET_RISK_FACTOR_BPS,
         initial_margin_bps: INITIAL_MARGIN_BPS,
         maintenance_margin_bps: MAINTENANCE_MARGIN_BPS,

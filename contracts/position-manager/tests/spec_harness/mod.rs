@@ -97,6 +97,12 @@ impl Protocol {
         // §12.3 splits pause from unpause across two authorities. These tests
         // are about what a pause does, not about who may call it, so one
         // address holds both.
+        // Order settlement is keeper-only.
+        cm_client.grant_role(
+            &admin,
+            &Symbol::new(&env, shared::constants::ROLE_KEEPER),
+            &keeper,
+        );
         for role in [ROLE_PAUSER, ROLE_UNPAUSER] {
             cm_client.grant_role(&admin, &Symbol::new(&env, role), &admin);
         }

@@ -306,8 +306,7 @@ pub fn effective_collateral(
 ) -> i128 {
     let mut value = math::add(env, stored_collateral, payable_pnl);
     value = math::add(env, value, pending.funding_received);
-    value = math::sub(env, value, pending.funding_paid_to_receivers);
-    value = math::sub(env, value, pending.funding_paid_to_lps);
+    value = math::sub(env, value, pending.funding_paid);
     math::sub(env, value, pending.borrow)
 }
 
@@ -358,13 +357,10 @@ mod tests {
 
     fn latched_side(factor: i128, reference: i128) -> MarketSide {
         MarketSide {
-            size_open_interest: 0,
-            base_exposure: 0,
-            stored_collateral_total: 0,
-            risk_units: 0,
             risk_state: RiskState::HardCap,
             hard_cap_payout_factor: factor,
             hard_cap_reference_pnl: reference,
+            ..MarketSide::new()
         }
     }
 

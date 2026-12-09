@@ -54,8 +54,6 @@ GLOBAL_CONFIG=$(jq -nc \
   --argjson min_position_lifetime "${MIN_POSITION_LIFETIME:-60}" \
   --argjson max_order_lifetime_seconds "${MAX_ORDER_LIFETIME_SECONDS:-604800}" \
   --argjson max_market_order_lifetime "${MAX_MARKET_ORDER_LIFETIME:-300}" \
-  --argjson min_borrow_fee_seconds "${MIN_BORROW_FEE_SECONDS:-900}" \
-  --argjson funding_half_life_seconds "${FUNDING_HALF_LIFE_SECONDS:-43200}" \
   --argjson max_price_age_seconds "${MAX_PRICE_AGE_SECONDS:-60}" \
   --argjson risk_capacity_limit_bps "${RISK_CAPACITY_LIMIT_BPS:-8500}" \
   --arg base_borrow_rate_bps_day "${BASE_BORROW_RATE_BPS_DAY:-25}" \
@@ -75,10 +73,8 @@ GLOBAL_CONFIG=$(jq -nc \
 
 MARKET_CONFIG=$(jq -nc \
   --argjson open_fee_bps "${OPEN_FEE_BPS:-0}" \
-  --argjson close_size_fee_bps "${CLOSE_SIZE_FEE_BPS:-5}" \
   --argjson close_pnl_fee_bps "${CLOSE_PNL_FEE_BPS:-1000}" \
   --arg max_funding_rate_bps_day "${MAX_FUNDING_RATE_BPS_DAY:-80}" \
-  --argjson instant_weight_bps "${INSTANT_WEIGHT_BPS:-3000}" \
   --argjson market_risk_factor_bps "${MARKET_RISK_FACTOR_BPS:-1000}" \
   --argjson initial_margin_bps "${INITIAL_MARGIN_BPS:-500}" \
   --argjson maintenance_margin_bps "${MAINTENANCE_MARGIN_BPS:-250}" \

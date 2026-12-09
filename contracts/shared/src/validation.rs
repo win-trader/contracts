@@ -4,7 +4,6 @@ use crate::types::{GlobalConfig, KeeperRewards, MarketConfig};
 const MAX_BOUNDED_DURATION: u64 = 86_400;
 const MAX_ORDER_LIFETIME_CEILING: u64 = 2_592_000;
 const MIN_MARKET_ORDER_LIFETIME: u64 = 60;
-const MAX_FUNDING_HALF_LIFE: u64 = 31_536_000;
 const MIN_CONFIG_TIMELOCK: u64 = 86_400;
 // LP settlement prices every market at ~12M instructions each (THREAT_MODEL
 // T-13); 16 keeps it under half the 400M per-transaction budget.
@@ -45,14 +44,10 @@ pub fn global_is_valid(c: &GlobalConfig) -> bool {
         || highest_reward > c.min_collateral
         || c.min_collateral <= c.keeper_rewards.liquidation
         || c.min_position_lifetime > MAX_BOUNDED_DURATION
-        || c.min_borrow_fee_seconds == 0
-        || c.min_borrow_fee_seconds > MAX_BOUNDED_DURATION
         || c.max_order_lifetime_seconds == 0
         || c.max_order_lifetime_seconds > MAX_ORDER_LIFETIME_CEILING
         || c.max_market_order_lifetime < MIN_MARKET_ORDER_LIFETIME
         || c.max_market_order_lifetime > c.max_order_lifetime_seconds
-        || c.funding_half_life_seconds < 60
-        || c.funding_half_life_seconds > MAX_FUNDING_HALF_LIFE
         || c.max_price_age_seconds == 0
         || c.max_price_age_seconds > MAX_BOUNDED_DURATION
         || c.risk_capacity_limit_bps == 0
@@ -75,11 +70,9 @@ pub fn global_is_valid(c: &GlobalConfig) -> bool {
 /// Whether a market config is internally consistent.
 pub fn market_is_valid(c: &MarketConfig) -> bool {
     !(c.open_fee_bps > BPS as u32
-        || c.close_size_fee_bps > BPS as u32
         || c.close_pnl_fee_bps > BPS as u32
         || c.max_funding_rate_bps_day < 0
         || c.max_funding_rate_bps_day > BPS
-        || c.instant_weight_bps > BPS as u32
         || c.market_risk_factor_bps == 0
         || c.market_risk_factor_bps > BPS as u32
         || c.maintenance_margin_bps == 0

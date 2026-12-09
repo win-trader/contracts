@@ -139,6 +139,30 @@ pub fn create_close(env: Env, position_id: u64, acceptable_price: i128) -> u64 {
     )
 }
 
+fn grace_elapsed(now: u64, action: &PendingAction) -> bool {
+    now >= action
+        .execute_after
+        .saturating_add(shared::constants::KEEPER_GRACE_SECONDS)
+}
+
+/// The owner frees a decrease or close no keeper settled within the grace
+/// period, so an unsettled action cannot hold the position's slot forever.
+pub fn cancel_mutation(env: Env, position_id: u64) {
+    let mut position = storage::get_position(&env, position_id);
+    position.owner.require_auth();
+    let Some(action_id) = position.pending_mutation_action_id else {
+        panic_with_error!(&env, PositionManagerError::ActionNotFound);
+    };
+    let action = storage::get_pending_action(&env, action_id);
+    if !grace_elapsed(env.ledger().timestamp(), &action) {
+        panic_with_error!(&env, PositionManagerError::TooEarly);
+    }
+    position.pending_mutation_action_id = None;
+    storage::remove_pending_action(&env, action_id);
+    storage::save_position(&env, &position);
+    events::emit_action_cancelled(&env, action_id, &action.owner, &action.market_id, 0);
+}
+
 struct Eligible {
     action: PendingAction,
     position: Position,
@@ -164,6 +188,11 @@ fn eligible(
     let now = env.ledger().timestamp();
     let config = storage::get_global_config(env);
 
+    // An exit must not depend on the keeper being up: once it has waited out
+    // the grace period, anyone may settle it.
+    if !grace_elapsed(now, &action) && !crate::auth::is_keeper(env, keeper_address) {
+        panic_with_error!(env, PositionManagerError::Unauthorized);
+    }
     if !action::delay_satisfied(now, action.execute_after) {
         return Err(ActionOutcome::NotReady);
     }
@@ -328,11 +357,7 @@ fn decrease_preflight(
     );
     let debits = math::add(
         env,
-        math::add(
-            env,
-            math::add(env, e.pending.funding_paid_to_receivers, negative),
-            e.pending.funding_paid_to_lps,
-        ),
+        math::add(env, e.pending.funding_paid, negative),
         e.pending.borrow,
     );
     let after_waterfall = math::sub(env, credits, debits);
@@ -345,7 +370,6 @@ fn decrease_preflight(
     }
     let closing = fees::calculate_closing_fee(
         env,
-        size_removed,
         payable,
         &e.pending,
         e.pending.borrow,
@@ -372,18 +396,7 @@ fn decrease_preflight(
         risk::maintenance_requirement(env, removed.new_size, &e.market.config),
         e.config.keeper_rewards.liquidation,
     );
-    // Upper bound on the survivor's rate: only the profit credit lowers equity.
-    let projected_rate = borrow::rate_at(
-        env,
-        math::sub(env, e.ledger.total_risk_units, removed.risk_removed),
-        core::cmp::max(math::sub(env, equity, payable), 0),
-    );
-    let projected_minimum = borrow::projected_minimum(env, projected_rate, removed.risk_after);
-    let surviving_effective = math::sub(
-        env,
-        math::add(env, stored_final, remaining_pnl),
-        projected_minimum,
-    );
+    let surviving_effective = math::add(env, stored_final, remaining_pnl);
     if surviving_effective <= threshold {
         return Some(FailureReason::InsufficientCollateral);
     }

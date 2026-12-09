@@ -6,11 +6,10 @@
 //!
 //! - a deposit pays it from its own asset escrow *before* conversion, so no
 //!   share is minted against value that went to the executor;
-//! - a successful withdrawal pays it from the assets it releases, *after*
-//!   every capacity and health check has passed on the full amount; and
-//! - a failed withdrawal pays nothing at all, because its escrow is shares
-//!   and taking the reward in shares would confiscate part of an LP's stake
-//!   for an outcome they did not cause.
+//! - a withdrawal prepays it in the asset when the request is made, because
+//!   its escrow is shares: the resolver is paid whatever the request's size
+//!   or outcome, so dust cannot occupy the queue for free, and no share is
+//!   ever taken from an LP's stake.
 
 mod common;
 
@@ -77,10 +76,10 @@ fn a_deposit_pays_its_reward_from_escrow_before_conversion() {
     assert_eq!(result.amount, expected);
 }
 
-/// §7.17 — a successful withdrawal pays the reward out of the assets it
-/// releases, after the gates have passed on the full amount.
+/// §7.17 — a withdrawal prepays its reward in the asset at creation; the
+/// resolver receives it and the LP receives every released asset.
 #[test]
-fn a_successful_withdrawal_pays_its_reward_from_the_assets_it_releases() {
+fn a_withdrawal_prepays_its_reward_and_releases_the_full_assets() {
     let w = World::new();
     let lp = Address::generate(&w.env);
     let executor = Address::generate(&w.env);
@@ -89,33 +88,35 @@ fn a_successful_withdrawal_pays_its_reward_from_the_assets_it_releases() {
     w.observe(defaults::LP_REQUEST_DELAY_LOCAL, PRICE);
     w.router().resolve_next(&executor);
 
+    let reward = global_config().keeper_rewards.lp_resolve;
     let shares = w.shares(&lp);
     let executor_before = w.balance(&executor);
+    assert!(
+        w.router().try_request_withdrawal(&lp, &shares).is_err(),
+        "a request that cannot prepay its reward is refused"
+    );
+    w.mint(&lp, reward);
     w.router().request_withdrawal(&lp, &shares);
     assert_eq!(w.shares(&lp), 0, "the shares are escrowed at creation");
+    assert_eq!(w.balance(&lp), 0, "and so is the reward");
 
     w.observe(defaults::LP_REQUEST_DELAY_LOCAL, PRICE);
     let result = w.router().resolve_next(&executor);
 
-    let reward = global_config().keeper_rewards.lp_resolve;
     assert_eq!(result.status, SettlementStatus::Settled);
     assert_eq!(result.reward, reward);
     assert_eq!(w.balance(&executor), executor_before + reward);
-    assert_eq!(
-        w.balance(&lp),
-        result.amount - reward,
-        "the LP receives the released assets net of the reward"
-    );
+    assert_eq!(w.balance(&lp), result.amount, "the LP receives every released asset");
     assert_eq!(w.vault_client().total_share_supply(), 0, "shares are burned");
 }
 
-/// §7.17 — a failed withdrawal pays **no** reward and returns the complete
-/// share escrow. Its escrow is shares, not cash.
+/// §7.17 — a failed withdrawal still pays its prepaid reward and returns
+/// the complete share escrow: no share is taken for the failure.
 ///
 /// The gate used here is the real one: open exposure raises the required
 /// risk backing, so free LP capital no longer covers the full stake.
 #[test]
-fn a_failed_withdrawal_pays_no_reward_and_returns_every_share() {
+fn a_failed_withdrawal_pays_its_prepaid_reward_and_returns_every_share() {
     let w = World::new();
     let c = w.client();
     let lp = Address::generate(&w.env);
@@ -139,13 +140,15 @@ fn a_failed_withdrawal_pays_no_reward_and_returns_every_share() {
     w.observe(10, PRICE);
     c.settle_market_open(&w.keeper, &action_id);
 
+    let reward = global_config().keeper_rewards.lp_resolve;
+    w.mint(&lp, reward);
     let id = w.router().request_withdrawal(&lp, &shares);
     w.observe(defaults::LP_REQUEST_DELAY_LOCAL, PRICE);
     let result = w.router().resolve_next(&executor);
 
     assert_eq!(result.status, SettlementStatus::Failed);
-    assert_eq!(result.reward, 0, "a failed withdrawal releases no assets");
-    assert_eq!(w.balance(&executor), executor_before);
+    assert_eq!(result.reward, reward, "the resolver is paid for clearing it");
+    assert_eq!(w.balance(&executor), executor_before + reward);
     assert_eq!(w.shares(&lp), shares, "the complete share escrow comes back");
     assert_eq!(w.router().get_request(&id).status, LpRequestStatus::Failed);
     // §7.17 — failing rather than reverting is what keeps the queue moving:

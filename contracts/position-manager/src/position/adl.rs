@@ -8,7 +8,7 @@ use crate::settle::{self, ClosingFee};
 use crate::{action, borrow, funding, keeper, ledger, math, risk, snapshot, storage};
 
 pub fn execute_adl(env: Env, keeper_address: Address, position_id: u64) -> ActionOutcome {
-    keeper_address.require_auth();
+    crate::auth::require_keeper(&env, &keeper_address);
 
     let position = storage::get_position(&env, position_id);
     let mut market = storage::get_market(&env, &position.market);

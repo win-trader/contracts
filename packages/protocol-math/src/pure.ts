@@ -3,8 +3,8 @@
 // protocol-scaled bigints (PRECISION for prices and USD, INDEX_PRECISION for
 // rates and indices).
 //
-// Funding previews are not ported: they integrate a skew EMA over time
-// (window.rs), so read accrued funding from the indexer instead.
+// Funding: the side with more open interest pays `fundingRate` per day on
+// its size and the other side earns the same rate (funding.rs).
 
 import { BPS, INDEX_PRECISION, PRECISION, SECONDS_PER_DAY } from "./constants.js";
 
@@ -98,14 +98,35 @@ export function borrowIndexDelta(rate: bigint, seconds: bigint): bigint {
   return (rate * seconds) / (BPS * SECONDS_PER_DAY);
 }
 
-/** Borrow fee due on a position: actual accrual, but never below its window minimum (`calculate_pending`). */
-export function pendingBorrow(
-  risk_units: bigint,
-  index_delta: bigint,
-  stored_minimum_borrow_fee: bigint,
+/** Borrow fee due on a position (`calculate_pending`). */
+export function pendingBorrow(risk_units: bigint, index_delta: bigint): bigint {
+  return ceilDiv(risk_units * index_delta, INDEX_PRECISION);
+}
+
+/**
+ * Funding rate in bps per day, scaled by INDEX_PRECISION, signed: positive
+ * means longs pay and shorts earn, negative the reverse (`funding::payer`).
+ * It is `max_rate · skew²` with `skew = (long − short) / (long + short)` over
+ * size open interest.
+ */
+export function fundingRate(
+  long_size_open_interest: bigint,
+  short_size_open_interest: bigint,
+  max_funding_rate_bps_day: bigint,
 ): bigint {
-  const actual = ceilDiv(risk_units * index_delta, INDEX_PRECISION);
-  return actual > stored_minimum_borrow_fee ? actual : stored_minimum_borrow_fee;
+  const total = long_size_open_interest + short_size_open_interest;
+  if (total === 0n) return 0n;
+  const diff = long_size_open_interest - short_size_open_interest;
+  const skew = ((diff < 0n ? -diff : diff) * INDEX_PRECISION) / total;
+  const first = (max_funding_rate_bps_day * INDEX_PRECISION * skew) / INDEX_PRECISION;
+  const rate = (first * skew) / INDEX_PRECISION;
+  return diff < 0n ? -rate : rate;
+}
+
+/** What a position of `size` pays (negative: earns) per day at `fundingRate`. */
+export function fundingPerDay(size: bigint, rate: bigint, is_long: boolean): bigint {
+  const signed = is_long ? rate : -rate;
+  return (size * signed) / (BPS * INDEX_PRECISION);
 }
 
 export function isTpTriggered(take_profit: bigint, mark_price: bigint, is_long: boolean): boolean {

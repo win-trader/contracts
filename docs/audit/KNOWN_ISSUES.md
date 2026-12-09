@@ -50,6 +50,20 @@ Operating requirements:
 - Registered market symbols must match the tickers the publishers push
   (`BTCUSD`, `ETHUSD`, `XLMUSD`).
 
+**No temporal bound.** The deviation gate compares the sources with each
+other, never with an earlier price: there is no TWAP and no limit on the move
+between consecutive prices. If both sources move together (both exchanges
+are manipulated, or both publisher keys are compromised), the protocol
+accepts the price. A halt on extreme moves was tested and dropped, because
+real large moves happen and a halt would stop the protocol when traders most
+need it. Until this is addressed, exposure is bounded by the deployment's
+limits: the open-interest caps and the ADL and hard-cap payout limits
+(`docs/plan/mainnet-softlaunch.md`). Planned, in order of
+preference: a third-party provider (in discussion with DIA and RedStone);
+otherwise more exchange publishers, so the median is a true median (the feed
+takes up to five); and a wide bound on the move between consecutive prices
+that real markets do not reach.
+
 ### K-2. Upgrade authority can replace any contract's code (T-03)
 
 The UPGRADER role proposes and executes WASM upgrades for every contract
@@ -79,36 +93,93 @@ install immediately, by design.
 
 ## Mechanism design
 
-### K-5. Keepers choose when to settle and whom to deleverage (T-09)
+### K-5. The keeper chooses when to settle and whom to deleverage (T-09)
 
-Settlement is permissionless. Whoever settles picks the moment, and so which
-fresh observation fills the order, within its execution window. Decreases
-and closes have no expiry. ADL may close any profitable position on a side
-in ADL or HardCap; no ordering is enforced. The protocol relies on competing
-keepers settling promptly.
+Only a KEEPER settles opens, take-profit, stop-loss and ADL, and decreases
+and closes for the first 300 seconds after they become executable. A trader
+therefore cannot settle their own order and pick the price that fills it;
+the KEEPER holder can, within the order's window, and is trusted not to. ADL
+may close any profitable position on a side in ADL or HardCap; no ordering
+is enforced. Liquidation, expired-order cleanup, index checkpoints and LP
+resolution are open to anyone, so safety does not depend on the keeper.
+Opens, take-profit and stop-loss do: while every keeper is down they do not
+execute (market opens expire and are refunded).
 
-### K-6. A pending decrease or close blocks further mutations until settled (T-10)
+ADL has no fallback caller either. With every keeper down a side in ADL or
+HardCap stays there until one returns; the owner of a position can still
+close it. The role may be held by several accounts, and the deployment grants
+it to a backup keeper on a separate host when one is configured.
 
-A position holds one pending decrease or close at a time, with no cancel and
-no expiry. If settlement returns a non-terminal outcome (`RequiresLiquidation`,
-`NotReady`), the action stays pending until a keeper retries it. Until then
-the owner cannot submit another decrease or close; TP/SL, liquidation and
-ADL still work. The invariant walk reproduces this. Keepers must retry.
+### K-6. A position holds one pending decrease or close (T-10)
 
-### K-7. LP share pricing ignores unrealized trader losses (T-12)
+If no keeper settles it within 300 seconds of becoming executable, anyone
+may settle it and its owner may cancel it (`cancel_mutation`) and submit
+another. Until then the owner cannot submit a second one; TP/SL, liquidation
+and ADL still work.
 
-`vault_nav = cash LP equity − Σ positive side PnL`. Sides with net losses,
-and fees accrued but not yet collected, are not counted. That is conservative
-for withdrawals, but prices deposits below fair value when traders are net
-losing, transferring value from existing LPs to depositors who time their
-requests. The 24h request delay and the deposit NAV gate limit it.
+The open-interest cap is checked when an order is submitted and again when
+it settles, and a pending order reserves nothing. Two orders pending at once
+can each pass the first check and the later one then fails at settlement,
+paying the keeper's failure reward from its escrow.
 
-### K-8. Funding can be pushed by a short-lived large position (T-f)
+A non-keeper settling a decrease or close inside the grace period is refused
+with `Unauthorized`, not returned `NotReady`.
 
-`instant_weight_bps` (default 30%) mixes live skew into the funding integral
-alongside the 12h EMA. A large one-sided position held briefly moves the
-rate for that whole side, limited by fees, `min_position_lifetime` (60s),
-and open-interest caps.
+### K-7. LP shares are priced from side totals (T-12)
+
+One figure, `vault_nav`, prices deposits and withdrawals (spec §2.3): cash
+LP equity, less the profit settlement would pay traders, plus each side's
+loss and accrued funding and borrow up to the collateral behind them, plus
+the LP share of the closing fee on profit. Settling a solvent position does
+not move it (spec §9.17). Side totals equal a position-by-position valuation
+except in four cases:
+
+- **A position past bankruptcy.** The cap is per side, so one position's
+  loss beyond its own collateral is counted against another's collateral.
+  The price is too high by that shortfall until the position is liquidated,
+  and a withdrawal settled in that window is overpaid at the expense of the
+  LPs who stay. It needs the price to cross the whole maintenance buffer with
+  the liquidation, open to anyone and rewarded, not taken.
+- **A side holding winners and losers.** The closing fee is counted on the
+  side's net profit, so the price is too low by at most the LP share of
+  `close_pnl_fee_bps` on the smaller of the two amounts.
+- **A closing fee that is not charged.** Liquidation and ADL waive it and a
+  thin profit caps it. The price includes the LP share of that fee and drops
+  by it when such a close happens. No LP request settles while a side is in
+  ADL or HardCap.
+- **The hard cap.** The cap is decided on a side's net profit and then pays
+  every winner one stored factor, so what LPs owe a capped side depends on
+  the order its positions settle and no single figure is right across the
+  latch. When a loser leaves a side whose winners alone exceed the cap, the
+  cap latches and the price rises by the winners' haircut, at most their
+  profit less the cap; a deposit settled just before takes a share of that.
+  Inside HardCap the price is too low by `(1 − factor)` of the side's
+  losses, and it falls by `(1 − factor)` of the open profit when the side
+  leaves the state. No LP request, deposit or withdrawal, settles while a
+  side is in ADL or HardCap, so those two errors price nothing and the latch
+  jump is what remains. The state needs a side's profit past 6% of LP
+  equity, which at soft-launch size is a 20–40% move on a full side.
+
+Earlier revisions counted trader profit only, on the argument that a price
+which cannot overstate is safe. It is not: the understatement could be
+created for free with an equal long and short and collected by depositing,
+or by staying while another LP withdrew. Spec §2.3.3 records the rejected
+rules.
+
+### K-8. Funding follows live skew (T-f)
+
+The side with more open interest pays `max_funding_rate_bps_day × skew²`
+on its size; the other side earns the same rate on its size and LPs keep
+the difference. There is no smoothing: a large position changes the rate at
+once, pays that rate itself while it is open, and leaves no effect after it
+closes. Open-interest caps bound the skew.
+
+Each checkpoint rounds the index step down and carries nothing forward, so a
+checkpoint forgoes less than one index unit, 10⁻¹⁴ of the paying side's
+size. Checkpointing every ledger forgoes under 2 × 10⁻¹⁰ of size per day
+against a maximum rate of 8 × 10⁻³. The funding clock is deliberately not
+held back to recover it: time carried across an open-interest change would be
+charged at a skew that did not exist while it elapsed.
 
 ## Liveness
 
@@ -144,12 +215,12 @@ outside the protocol's control.
 
 ## Engineering constraints
 
-### K-13. PositionManager size headroom is about 3 KB
+### K-13. PositionManager size headroom is about 12.8 KB
 
-The optimized PositionManager is 128,027 bytes against the network's
-131,072-byte cap (the build fails above it). A fix that adds substantial code
-may need to be offset elsewhere. The fallback is the standalone binaryen
-optimizer, which saved 5.5 KB in testing.
+The optimized PositionManager is 118,244 bytes against the network's
+131,072-byte cap (the build fails above it). Re-measure with the pinned CLI
+(`make optimize && bash scripts/check-sizes.sh`) before relying on the
+figure.
 
 ### K-14. Some views exist only in test builds
 

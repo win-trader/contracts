@@ -1,4 +1,4 @@
-use soroban_sdk::{panic_with_error, Env, U256};
+use soroban_sdk::{panic_with_error, Env};
 
 use shared::constants::{BPS, INDEX_PRECISION, PRICE_PRECISION};
 
@@ -26,30 +26,6 @@ pub fn mul_div_floor(env: &Env, a: i128, b: i128, denominator: i128) -> i128 {
 
 pub fn mul_div_ceil(env: &Env, a: i128, b: i128, denominator: i128) -> i128 {
     shared::math::mul_div_ceil(env, a, b, denominator).unwrap_or_else(|| fail(env))
-}
-
-pub fn mul_div_trunc(env: &Env, a: i128, b: i128, denominator: i128) -> i128 {
-    shared::math::mul_div_trunc(env, a, b, denominator).unwrap_or_else(|| fail(env))
-}
-
-pub fn carried_div(env: &Env, numerator: &U256, divisor: i128, remainder: i128) -> (i128, i128) {
-    shared::math::carried_div(env, numerator, divisor, remainder).unwrap_or_else(|| fail(env))
-}
-
-pub fn widen(env: &Env, value: i128) -> U256 {
-    shared::math::widen(env, value).unwrap_or_else(|| fail(env))
-}
-
-pub fn wide_mul_div_floor(env: &Env, n: &U256, b: i128, d: i128) -> U256 {
-    shared::math::wide_mul_div_floor(env, n, b, d).unwrap_or_else(|| fail(env))
-}
-
-pub fn mul_mul_div_ceil(env: &Env, a: i128, b: i128, c: i128, d: i128) -> i128 {
-    shared::math::mul_mul_div_ceil(env, a, b, c, d).unwrap_or_else(|| fail(env))
-}
-
-pub fn widen_mul(env: &Env, a: i128, b: i128) -> U256 {
-    widen(env, a).mul(&widen(env, b))
 }
 
 pub fn base_added(env: &Env, size: i128, price: i128, is_long: bool) -> i128 {
@@ -112,17 +88,9 @@ pub fn skew_frac(env: &Env, long_base: i128, short_base: i128) -> i128 {
     }
 }
 
-pub fn integral_skew(env: &Env, skew: i128, ema: i128, instant_weight_bps: u32) -> i128 {
-    let w = instant_weight_bps as i128;
-    add(
-        env,
-        mul_div_trunc(env, skew, w, BPS),
-        mul_div_trunc(env, ema, sub(env, BPS, w), BPS),
-    )
-}
-
-pub fn rate_from_integral(env: &Env, max_rate: i128, integral: i128) -> i128 {
-    let magnitude = integral.abs();
+/// Quadratic in the skew: `max_rate * skew^2`, scaled by `INDEX_PRECISION`.
+pub fn funding_rate(env: &Env, max_rate: i128, skew: i128) -> i128 {
+    let magnitude = skew.abs();
     let max_scaled = mul(env, max_rate, INDEX_PRECISION);
     let first = mul_div_floor(env, max_scaled, magnitude, INDEX_PRECISION);
     mul_div_floor(env, first, magnitude, INDEX_PRECISION)
@@ -166,21 +134,21 @@ mod tests {
     const UNIT: i128 = PRICE_PRECISION;
 
     #[test]
-    fn rate_from_integral_is_quadratic() {
+    fn funding_rate_is_quadratic() {
         let e = env();
         let max_rate = 100;
-        assert_eq!(rate_from_integral(&e, max_rate, 0), 0);
+        assert_eq!(funding_rate(&e, max_rate, 0), 0);
         assert_eq!(
-            rate_from_integral(&e, max_rate, INDEX_PRECISION),
+            funding_rate(&e, max_rate, INDEX_PRECISION),
             max_rate * INDEX_PRECISION
         );
         assert_eq!(
-            rate_from_integral(&e, max_rate, -INDEX_PRECISION),
+            funding_rate(&e, max_rate, -INDEX_PRECISION),
             max_rate * INDEX_PRECISION,
             "the rate is unsigned; the sign picks the payer side"
         );
         assert_eq!(
-            rate_from_integral(&e, max_rate, INDEX_PRECISION / 2),
+            funding_rate(&e, max_rate, INDEX_PRECISION / 2),
             max_rate * INDEX_PRECISION / 4
         );
     }

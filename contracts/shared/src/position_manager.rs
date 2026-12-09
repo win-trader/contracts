@@ -49,6 +49,10 @@ pub trait PositionManager {
     /// Commit a full close of whatever size remains at settlement.
     fn create_close(env: Env, position_id: u64, acceptable_price: i128) -> u64;
 
+    /// Cancel a pending decrease or close that no keeper settled within
+    /// `KEEPER_GRACE_SECONDS` of becoming executable (owner only).
+    fn cancel_mutation(env: Env, position_id: u64);
+
     /// Settle a committed decrease.
     fn settle_decrease(env: Env, keeper: Address, action_id: u64) -> ActionOutcome;
 

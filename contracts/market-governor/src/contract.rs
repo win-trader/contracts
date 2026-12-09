@@ -108,6 +108,8 @@ impl MarketGovernor for MarketGovernorContract {
         require_valid_global(&env, &config);
         let current = &env.current_contract_address();
         if global_is_conservative(&pm(&env).global_config(), &config) {
+            // A proposal queued against the old config would undo this cut.
+            storage::clear_pending_global(&env);
             pm(&env).install_global_config(current, &caller, &config);
             return;
         }
@@ -148,6 +150,8 @@ impl MarketGovernor for MarketGovernorContract {
             _ => true,
         };
         if immediate {
+            // A proposal queued against the old config would undo this cut.
+            storage::clear_pending_market(&env, &market_symbol);
             pm.install_market_config(&env.current_contract_address(), &caller, &market_symbol, &config);
             return;
         }
@@ -215,6 +219,8 @@ impl MarketGovernor for MarketGovernorContract {
 
     fn deregister_market(env: Env, caller: Address, market_symbol: Symbol) {
         require_role(&env, &caller, ROLE_ADMIN);
+        // A queued proposal would relist the market once its timelock passed.
+        storage::clear_pending_market(&env, &market_symbol);
         pm(&env).deregister_market(&env.current_contract_address(), &caller, &market_symbol);
     }
 

@@ -4,7 +4,8 @@ WinTrader perpetual DEX on Stellar Soroban. Liquidity providers deposit USDC
 into a vault and act as counterparty to leveraged long and short positions,
 priced by the protocol's own SEP-40 feed (`cex-feed`, a median of Binance and
 KuCoin publishers). Trader actions are two-phase: commit,
-then a permissionless keeper settles at a fresh price.
+then a keeper (the KEEPER role) settles at a fresh price. Liquidation and
+exits past a 300-second grace period are open to anyone.
 
 **Audit commit:** the tag `audit-2026-10-06` (not a `v*` tag; those publish to npm).
 
@@ -14,7 +15,7 @@ In scope, all under `contracts/`:
 
 | Crate | Role |
 |---|---|
-| `shared` | Types, constants, maths (`math.rs`, `fixed.rs`), per-config validation, shared events, the timelocked-upgrade trait, and the contract interfaces, including the SEP-40 price-feed client |
+| `shared` | Types, constants, maths (`math.rs`), per-config validation, shared events, the timelocked-upgrade trait, and the contract interfaces, including the SEP-40 price-feed client |
 | `config-manager` | Role registry, two-step admin transfer, upgrade timelock |
 | `market-governor` | Configuration proposals, timelocks, conservative fast path; installs into the PositionManager |
 | `position-manager` | Positions, pending actions, fees, funding, borrow, risk states, liquidation, ADL, settlement, LP accounting snapshot |
@@ -77,15 +78,31 @@ Canonical SHA-256 of the optimized WASM at the audit commit:
 | `request_router` | 37,384 | `d9ce1a84c05faabdcf970b8d1c13b2b37272279af2bdc54a4e16960b773414dd` |
 | `cex_feed` | — | Not in `audit-2026-10-06`; take its hash from `make repro` at the next audit tag. |
 
+Canonical SHA-256 at the soft-launch candidate, tag `v0.4.1` (deployed to
+testnet on 2026-12-09):
+
+| Contract | Bytes | SHA-256 |
+|---|---|---|
+| `config_manager` | 31,981 | `42b2728dba57753a2487e901a2d7917fc5d7e95b1579019003851ea039ca5b30` |
+| `market_governor` | 41,646 | `8c8f3eb9b586fbe7cb77f017b57e4a6b9f9cdcdca8fd6bbe73feed177749adb8` |
+| `position_manager` | 118,244 | `48c6c56ad32fe7ba7ba15862f4cfa27fb40f55b6e870bd72f12953143cc3045d` |
+| `vault` | 77,463 | `ff10535b1f1a208cb12625f766601dab35fe82859390abac73de392376984307` |
+| `request_router` | 37,246 | `617bbec9e176eb442ce4555beb7493b45106415685c477c8c9c5419b824094b3` |
+| `cex_feed` | 31,755 | `e07b80980ad8a9a9d0b536a127859e8c13cbb38b1fbfe22d8e9d02be8a32ddde` |
+
 The network caps contract size at 131,072 bytes; the build fails above it.
 
 ## Tests
 
-192 tests (`cargo test --workspace`), including:
+199 tests (`cargo test --workspace`), including:
 
 - `position-manager/tests/spec_*.rs`: suites derived from the specification;
 - `tests/invariants.rs`: a seeded random walk over every protocol path that
-  reconciles cash, claims, aggregates and router escrow after every step;
+  reconciles cash, claims, aggregates and router escrow after every step, and
+  holds the LP share price to its stated bounds against a position-by-position
+  valuation;
+- `tests/lp_share_price.rs`: the share-price rule, its bounded errors, and
+  the attacks a one-sided price allowed;
 - `tests/threat_model.rs`, `tests/governor.rs`, `tests/review_findings.rs`:
   a regression test for every fixed finding;
 - `cex-feed/tests/feed.rs` and `position-manager/tests/cex_feed.rs`: the
