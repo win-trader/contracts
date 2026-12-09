@@ -21,6 +21,34 @@ Parameters: [`deployments/mainnet-softlaunch.env`](../../deployments/mainnet-sof
    affordable publisher budget (two publishers × 86,400 / heartbeat
    transactions a day).
 
+### Testnet run, 2026-12-09
+
+Tag `v0.4.1`, deployed fresh with the parameters in
+`mainnet-softlaunch.env` (LP delay shortened to 300 s), both publishers, the
+indexer and the keeper. Executed at least once: LP deposit and withdrawal,
+market open, limit open, decrease, close, take-profit, stop-loss,
+liquidation, ADL, expired-order cleanup and `update_indices`. Liquidation and
+ADL were forced by publishing a ±20% XLM price from both publisher keys. The
+app was not part of the run.
+
+Fee charged per call, in XLM:
+
+| Call | XLM |
+|---|---|
+| `settle_market_open`, `settle_limit_open` | 0.116–0.176 (average 0.134) |
+| `resolve_next` | 0.015–0.047 |
+| `settle_decrease`, `settle_close`, take-profit, stop-loss, liquidation, ADL | 0.003 |
+| `clean_expired_entry` | 0.002 |
+| `update_indices` (no reward; one per market with open interest per minute) | 0.0012 |
+| Publisher round, per publisher | 0.0009 |
+
+An open costs forty times a close because whoever settles it prepays 46 days
+of storage rent for the new position (`SHARED_BUMP`); 98% of the fee is rent.
+At XLM = $0.124 the $0.02 reward is 0.161 XLM, so an open roughly breaks even
+and every other rewarded call earns about 0.16 XLM. Above roughly $0.15 per
+XLM an open costs the keeper more than its reward; an open and its close
+together stay profitable up to roughly $0.29.
+
 ## Accounts
 
 Ten accounts, each a separate key, all funded with XLM:

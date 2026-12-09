@@ -78,6 +78,18 @@ Canonical SHA-256 of the optimized WASM at the audit commit:
 | `request_router` | 37,384 | `d9ce1a84c05faabdcf970b8d1c13b2b37272279af2bdc54a4e16960b773414dd` |
 | `cex_feed` | — | Not in `audit-2026-10-06`; take its hash from `make repro` at the next audit tag. |
 
+Canonical SHA-256 at the soft-launch candidate, tag `v0.4.1` (deployed to
+testnet on 2026-12-09):
+
+| Contract | Bytes | SHA-256 |
+|---|---|---|
+| `config_manager` | 31,981 | `42b2728dba57753a2487e901a2d7917fc5d7e95b1579019003851ea039ca5b30` |
+| `market_governor` | 41,646 | `8c8f3eb9b586fbe7cb77f017b57e4a6b9f9cdcdca8fd6bbe73feed177749adb8` |
+| `position_manager` | 118,244 | `48c6c56ad32fe7ba7ba15862f4cfa27fb40f55b6e870bd72f12953143cc3045d` |
+| `vault` | 77,463 | `ff10535b1f1a208cb12625f766601dab35fe82859390abac73de392376984307` |
+| `request_router` | 37,246 | `617bbec9e176eb442ce4555beb7493b45106415685c477c8c9c5419b824094b3` |
+| `cex_feed` | 31,755 | `e07b80980ad8a9a9d0b536a127859e8c13cbb38b1fbfe22d8e9d02be8a32ddde` |
+
 The network caps contract size at 131,072 bytes; the build fails above it.
 
 ## Tests
