@@ -1,12 +1,12 @@
 use soroban_sdk::{panic_with_error, Address, Env, Symbol};
 
-use shared::constants::{BPS, PRICE_DECIMALS, PRICE_PRECISION};
-use shared::{AccountingSnapshot, Asset, PriceFeedClient, StampedPrice};
+use shared::constants::{BPS, PRICE_DECIMALS};
+use shared::{AccountingSnapshot, Asset, GlobalConfig, Market, PriceFeedClient, StampedPrice};
 
 use crate::errors::PositionManagerError;
+use crate::funding;
 use crate::ledger::Ledger;
-use crate::risk;
-use crate::{math, storage};
+use crate::{fees, math, risk, storage};
 
 pub fn read_stamped_price(env: &Env, symbol: &Symbol) -> StampedPrice {
     let feed = storage::get_price_feed(env);
@@ -46,7 +46,8 @@ pub fn build_snapshot(
     let claims = ledger.non_lp_claims(env);
     let shortfall = core::cmp::max(math::sub(env, claims, physical), 0);
     let equity = ledger.cash_lp_equity(env, physical);
-    let mut aggregate_pnl_numerator = 0i128;
+    let config = storage::get_global_config(env);
+    let mut open_position_value = 0i128;
     let mut restricted_side_count = 0u32;
     let mut deleveraging_side_count = 0u32;
     let mut min_equity_clear_of_adl = 0i128;
@@ -63,30 +64,19 @@ pub fn build_snapshot(
             && market.short.base_exposure == 0;
         let price = if empty { 0 } else { read_stamped_price(env, &symbol).price };
 
-        let long_num = math::sub(
-            env,
-            math::mul(env, market.long.base_exposure, price),
-            math::mul(env, market.long.size_open_interest, PRICE_PRECISION),
-        );
-        let short_num = math::sub(
-            env,
-            math::mul(env, market.short.size_open_interest, PRICE_PRECISION),
-            math::mul(env, market.short.base_exposure, price),
-        );
-        aggregate_pnl_numerator = math::add(
-            env,
-            aggregate_pnl_numerator,
-            math::add(
-                env,
-                core::cmp::max(long_num, 0),
-                core::cmp::max(short_num, 0),
-            ),
-        );
-
         let assessment = risk::assess(env, &market, price, equity);
         if mutate_risk {
             risk::apply(env, ledger, &symbol, actor, &mut market, &assessment);
             storage::save_market(env, &symbol, &market);
+        }
+        if !empty {
+            for is_long in [true, false] {
+                open_position_value = math::add(
+                    env,
+                    open_position_value,
+                    side_value(env, ledger, &market, is_long, price, &config),
+                );
+            }
         }
         restricted_side_count += assessment.restricted_sides();
         deleveraging_side_count += assessment.deleveraging_sides();
@@ -99,17 +89,7 @@ pub fn build_snapshot(
         i += 1;
     }
 
-    let nav_num = math::sub(
-        env,
-        math::mul(env, equity, PRICE_PRECISION),
-        aggregate_pnl_numerator,
-    );
-    let nav = if nav_num <= 0 {
-        0
-    } else {
-        nav_num / PRICE_PRECISION
-    };
-    let config = storage::get_global_config(env);
+    let nav = core::cmp::max(math::add(env, equity, open_position_value), 0);
     let required = if ledger.total_risk_units == 0 {
         0
     } else {
@@ -137,6 +117,51 @@ pub fn build_snapshot(
         deleveraging_side_count,
         min_equity_clear_of_adl,
     }
+}
+
+/// What one side's positions would hand LPs, less what LPs would pay them,
+/// if they all settled at `price` (spec §2.3). Built from the side's totals;
+/// §2.3.2 lists where that differs from a walk over its positions.
+fn side_value(
+    env: &Env,
+    ledger: &Ledger,
+    market: &Market,
+    is_long: bool,
+    price: i128,
+    config: &GlobalConfig,
+) -> i128 {
+    let side = market.side(is_long);
+    let raw = math::pnl(env, is_long, side.size_open_interest, side.base_exposure, price);
+    let profit = core::cmp::max(risk::payable_pnl(env, raw, side), 0);
+    let loss = core::cmp::max(-raw, 0);
+    let (funding_due, borrow_due) = funding::side_dues(env, ledger, market, is_long);
+
+    // Settlement collects funding, then loss, then borrow, from the side's
+    // collateral and the profit credited to it.
+    let senior = math::add(env, funding_due, loss);
+    let collectible = core::cmp::min(
+        math::add(env, senior, borrow_due),
+        math::add(env, side.stored_collateral_total, profit),
+    );
+    let borrow_collected =
+        core::cmp::min(borrow_due, core::cmp::max(math::sub(env, collectible, senior), 0));
+    let lp_borrow = math::mul_div_floor(
+        env,
+        borrow_collected,
+        config.borrow_lp_revenue_share_bps as i128,
+        BPS,
+    );
+    // The fee on the side's net profit. A per-position cap or waiver is not
+    // visible from side totals (§2.3.2).
+    let lp_closing_fee = math::mul_div_floor(
+        env,
+        fees::nominal_closing_fee(env, profit, &market.config),
+        config.fee_lp_revenue_share_bps as i128,
+        BPS,
+    );
+
+    let to_lps = math::add(env, math::sub(env, collectible, borrow_collected), lp_borrow);
+    math::sub(env, math::add(env, to_lps, lp_closing_fee), profit)
 }
 
 fn equity_clear_of_adl(env: &Env, positive_pnl: i128, adl_pnl_factor_bps: u32) -> i128 {

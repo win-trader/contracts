@@ -55,29 +55,10 @@ pub fn rate_at(env: &Env, total_risk_units: i128, cash_lp_equity: i128) -> i128 
 
 pub fn calculate_pending(env: &Env, ledger: &Ledger, position: &Position) -> i128 {
     let delta = crate::funding::index_delta(env, ledger.borrow_index, position.borrow_index_snapshot);
-    let actual = math::mul_div_ceil(env, position.risk_units, delta, INDEX_PRECISION);
-    core::cmp::max(actual, position.stored_minimum_borrow_fee)
+    math::mul_div_ceil(env, position.risk_units, delta, INDEX_PRECISION)
 }
 
-pub fn initialize_window(env: &Env, ledger: &Ledger, position: &mut Position) {
-    let config = storage::get_global_config(env);
+/// Borrow accrues from here: the position owes nothing for the index so far.
+pub fn start_window(ledger: &Ledger, position: &mut Position) {
     position.borrow_index_snapshot = ledger.borrow_index;
-    position.stored_minimum_borrow_fee = math::mul_mul_div_ceil(
-        env,
-        position.risk_units,
-        ledger.current_borrow_rate,
-        config.min_borrow_fee_seconds as i128,
-        math::mul(env, INDEX_PRECISION, BPS * SECONDS_PER_DAY as i128),
-    );
-}
-
-pub fn projected_minimum(env: &Env, rate: i128, risk_units: i128) -> i128 {
-    let config = storage::get_global_config(env);
-    math::mul_mul_div_ceil(
-        env,
-        risk_units,
-        rate,
-        config.min_borrow_fee_seconds as i128,
-        math::mul(env, INDEX_PRECISION, BPS * SECONDS_PER_DAY as i128),
-    )
 }

@@ -26,6 +26,7 @@ pub enum PositionManagerError {
     UpgradeTimelockNotElapsed = 31,
     InsufficientCollateral = 32,
     MarketLimitExceeded = 33,
+    ExposureCapExceeded = 34,
 
     InvalidAmount = 40,
     InvalidConfig = 41,

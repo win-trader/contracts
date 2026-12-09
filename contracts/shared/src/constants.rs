@@ -22,6 +22,11 @@ pub const ROLE_UNPAUSER: &str = "UNPAUSER";
 
 pub const ROLE_ORACLE: &str = "ORACLE";
 pub const ROLE_PROTOCOL: &str = "PROTOCOL";
+/// Settles orders, triggers and ADL. Liquidation and cleanup stay open to anyone.
+pub const ROLE_KEEPER: &str = "KEEPER";
+/// How long a pending decrease or close waits for a keeper before anyone may
+/// settle it and its owner may cancel it.
+pub const KEEPER_GRACE_SECONDS: u64 = 300;
 pub const DEFAULT_UPGRADE_TIMELOCK: u64 = 86_400;
 
 pub const MIN_UPGRADE_TIMELOCK: u64 = 86_400;

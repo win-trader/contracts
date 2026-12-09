@@ -10,6 +10,21 @@ pub fn require_role(env: &Env, caller: &Address, role: &str) {
     shared::bump_instance_ttl(env);
 }
 
+/// Order settlement is keeper-only so a trader cannot pick the moment their
+/// own order fills (THREAT_MODEL T-09).
+pub fn require_keeper(env: &Env, caller: &Address) {
+    require_role(env, caller, shared::constants::ROLE_KEEPER);
+}
+
+pub fn is_keeper(env: &Env, caller: &Address) -> bool {
+    shared::has_role(
+        env,
+        &storage::get_config_manager(env),
+        shared::constants::ROLE_KEEPER,
+        caller,
+    )
+}
+
 pub fn require_vault(env: &Env, caller: &Address) {
     caller.require_auth();
     if &storage::get_vault(env) != caller {

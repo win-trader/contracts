@@ -4,7 +4,6 @@ pub mod config_manager;
 pub mod constants;
 pub mod defaults;
 pub mod events;
-pub mod fixed;
 pub mod market_governor;
 pub mod math;
 pub mod position_manager;
@@ -25,12 +24,12 @@ pub use price_feed::{Asset, PriceData, PriceFeed, PriceFeedClient, StampedPrice}
 pub use request_router::{RequestRouter, RequestRouterClient};
 pub use types::{
     AccountingSnapshot, ActionKind, ActionOutcome, ActionPayload, ClosePayload, DecreasePayload,
-    FailureReason, FundingIndices, GlobalConfig,
+    FailureReason, GlobalConfig,
     KeeperRewards, LpConfig, LpRequest, LpRequestKind, LpRequestStatus, Market, MarketConfig,
     MarketSide, MigrationData, OpenPayload, PayerSide, PendingAction,
     PendingFeesView, PendingGlobalConfig, PendingMarketConfig, PendingPriceFeed, PendingUpgrade,
     Position,
-    RemainderGroup, RiskState,
+    RiskState,
     SettlementResult, SettlementStatus, Trigger, TriggerCondition,
     TriggerInstruction,
 };

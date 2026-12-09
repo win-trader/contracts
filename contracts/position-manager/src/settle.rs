@@ -197,6 +197,8 @@ impl<'a> Settlement<'a> {
         );
         let negative = core::cmp::max(-raw_pnl, 0);
         let pending = crate::funding::pending_fees(env, ledger, &position, &market);
+        // Out of the side's snapshot sums until `finish` puts a survivor back.
+        funding::detach(env, &position, &mut market);
         let effective_collateral =
             risk::effective_collateral(env, position.stored_collateral, payable, &pending);
         let liquidation_threshold = core::cmp::max(
@@ -310,7 +312,6 @@ impl<'a> Settlement<'a> {
         }
         let fee = fees::calculate_closing_fee(
             self.env,
-            self.size_removed,
             self.payable,
             &self.pending,
             self.pending.borrow,
@@ -342,7 +343,6 @@ impl<'a> Settlement<'a> {
 
     fn reduce_exposure(&mut self) {
         let is_long = self.position.is_long;
-        funding::reset_receiver_distribution_remainder(&mut self.market, is_long);
         let side = self.market.side_mut(is_long);
         side.size_open_interest = math::sub(self.env, side.size_open_interest, self.size_removed);
         side.base_exposure = math::sub(self.env, side.base_exposure, self.removed.base_removed);
@@ -434,12 +434,13 @@ impl<'a> Settlement<'a> {
         );
 
         funding::verify_no_final_receiver_residue(self.env, self.ledger);
-        storage::save_market(self.env, &self.position.market, &self.market);
-        borrow::refresh_rate(self.env, self.ledger, physical_after);
         if self.survives {
-            borrow::initialize_window(self.env, self.ledger, &mut self.position);
+            borrow::start_window(self.ledger, &mut self.position);
+            funding::attach(self.env, &self.position, &mut self.market);
             storage::save_position(self.env, &self.position);
         }
+        storage::save_market(self.env, &self.position.market, &self.market);
+        borrow::refresh_rate(self.env, self.ledger, physical_after);
 
         SettleHeader {
             position_id: self.position.id,

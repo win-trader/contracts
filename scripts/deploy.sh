@@ -328,6 +328,15 @@ for role in "${ROLES[@]}"; do
   invoke --id "$CM_ID" -- grant_role \
     --caller "$ADMIN_ADDR" --role "$role" --account "$(holder "$role")"
 done
+# Only a KEEPER settles orders, triggers and ADL. Liquidation, expired-order
+# cleanup and exits past their grace period stay open to anyone.
+# KEEPER_BACKUP_ADDR is an optional second keeper on another host, so opens,
+# triggers and ADL survive the first one being down.
+for keeper_addr in "$KEEPER_ADDR" ${KEEPER_BACKUP_ADDR:-}; do
+  echo "  KEEPER → $keeper_addr"
+  invoke --id "$CM_ID" -- grant_role \
+    --caller "$ADMIN_ADDR" --role KEEPER --account "$keeper_addr"
+done
 
 # ---------- Register markets ----------
 # A first registration applies immediately; later changes go through the timelock.
@@ -359,6 +368,10 @@ echo "  ✓ position-manager → vault"
 for role in "${ROLES[@]}"; do
   expect_eq "has_role($role)" \
     "$(invoke --send=no --id "$CM_ID" -- has_role --role "$role" --account "$(holder "$role")")" "true"
+done
+for keeper_addr in "$KEEPER_ADDR" ${KEEPER_BACKUP_ADDR:-}; do
+  expect_eq "has_role(KEEPER, $keeper_addr)" \
+    "$(invoke --send=no --id "$CM_ID" -- has_role --role KEEPER --account "$keeper_addr")" "true"
 done
 # LP settlement needs a fresh price for every registered market (THREAT_MODEL T-02).
 for ticker in "${TICKERS[@]}"; do

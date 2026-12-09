@@ -1,8 +1,9 @@
 # Mainnet soft launch
 
-A first mainnet deployment with real USDC at toy size: $1–$3 positions, 3x
-leverage, $25 of open interest per side, the operator as the only LP. Its
-purpose is to run every path (commit, settle, TP/SL, liquidation, LP queue,
+A first mainnet deployment with real USDC at toy size, before the audit is
+complete: $1 minimum collateral, 3x leverage, bets of at most $5 of
+collateral ($15 of size), $150 of open interest per side per market, and
+$500–$1,000 of LP capital seeded by the operator. Its purpose is to run every path (commit, settle, TP/SL, liquidation, LP queue,
 feed outage) against mainnet fees and latency before the limits go up.
 
 Parameters: [`deployments/mainnet-softlaunch.env`](../../deployments/mainnet-softlaunch.env).
@@ -33,8 +34,9 @@ Ten accounts, each a separate key, all funded with XLM:
 | oracle | ORACLE (feed proposals) | Cold |
 | protocol | PROTOCOL | Cold |
 | binance-oracle, kucoin-oracle | cex-feed publishers | Hot, on the publisher host |
-| keeper | settles; earns rewards | Hot, on the backend host |
-| LP | the operator's USDC | Wallet |
+| keeper | KEEPER (granted by `deploy.sh`): the only account that settles opens, take-profit, stop-loss and ADL; earns rewards | Hot, on the backend host |
+| keeper backup (optional) | KEEPER, granted when `KEEPER_BACKUP_ADDR` is set at deploy. Without it nobody can run ADL or settle opens and triggers while the keeper is down | Hot, on a different host from the keeper |
+| LP | the operator's seed USDC | Wallet |
 
 `deploy.sh` refuses a mainnet run if any role equals admin or UPGRADER equals
 PAUSER, and refuses a publisher equal to admin.
@@ -46,6 +48,10 @@ cd contracts
 set -a; source deployments/mainnet-softlaunch.env; set +a
 NETWORK_KEY=mainnet bash scripts/deploy.sh   # builds with `make repro` (Docker); asks you to type MAINNET
 ```
+
+This build is for a fresh deployment only. Stored layouts changed (market
+sides gained the fee snapshot sums) and no migration ships with it, so an
+existing deployment, testnet included, is redeployed and not upgraded.
 
 Run `scripts/deploy.sh` directly: `make deploy-mainnet` first runs the host
 `make optimize`, which requires stellar CLI 27.0.0. The script verifies the
@@ -59,10 +65,18 @@ Then, in order:
 2. Publish `@win-trader/config` with the mainnet addresses; roll it into
    `offchain`, `oracles`, and `app`.
 3. Start the indexer and keeper (`offchain`, `NETWORK=mainnet`).
-4. Deposit the LP seed (suggested $100–$200) through the request router and
-   let the keeper resolve it.
-5. Deploy the app with LP deposits hidden. Open, close, and liquidate a $1
-   position yourself before telling anyone.
+4. Deposit the LP seed ($500–$1,000) through the request router and let the
+   keeper resolve it.
+5. Deploy the app with a warning on every page that takes funds (trading and
+   LP deposits): the contracts are not audited, and deposits are at the
+   user's own risk. Nothing on-chain limits LP deposits.
+6. The app's order form caps a bet at $5 of collateral. The contracts have no
+   per-position limit: a direct caller can open up to the side's remaining
+   open interest. An order that does not fit under the cap is refused when
+   it is submitted.
+   The app's withdrawal form must check the LP holds the resolve reward
+   (`KEEPER_REWARD`, $0.02 here) in USDC: a withdrawal prepays it.
+7. Open, close, and liquidate a $1 position yourself before telling anyone.
 
 ## Watch
 
@@ -87,3 +101,15 @@ ADMIN) stops pricing immediately; replace it through `propose_sources`
 `governor.propose_market_config` with higher `max_*_size_open_interest` or
 lower `initial_margin_bps` waits `config_timelock_seconds` (one day here), then
 anyone applies it. Lowering caps or raising margin applies immediately.
+
+Do not raise any limit before both of these are done:
+
+- The audit of the deployed commit is complete and its findings are resolved.
+  The deployed commit differs from the one the auditor first read: the
+  closing fee is a share of profit only, the minimum borrow charge is gone,
+  funding follows live skew, settlement needs the KEEPER role, LP shares are
+  priced on one marked value that counts trader losses and accrued fees, and
+  withdrawals prepay their reward.
+- The price feed has a defence against both sources moving together (K-1): a
+  third-party provider, more publishers, or a bound on the move between
+  consecutive prices. The two publishers also run on separate hosts by then.

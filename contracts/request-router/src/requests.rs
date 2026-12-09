@@ -139,6 +139,17 @@ pub(crate) fn request_withdrawal(env: &Env, owner: Address, shares: i128) -> u64
         &env.current_contract_address(),
         shares,
     );
+    // Prepaid in the asset, so every request pays whoever resolves it,
+    // whatever its size or outcome: dust cannot occupy the queue for free.
+    if reward > 0 {
+        transfer(
+            env,
+            &storage::asset(env),
+            &owner,
+            &env.current_contract_address(),
+            reward,
+        );
+    }
     let id = storage::next_id(env);
     storage::advance_next_id(env, id);
     let now = env.ledger().timestamp();
@@ -195,7 +206,8 @@ pub(crate) fn resolve_next(env: &Env, executor: Address) -> SettlementResult {
     let vault_client = VaultClient::new(env, &vault_address);
     let current = env.current_contract_address();
     let result = if request.kind == LpRequestKind::Deposit {
-        let reward = core::cmp::min(request.reward, request.amount);
+        // `request_deposit` requires amount > reward.
+        let reward = request.reward;
         let deposit_assets = request.amount - reward;
         let asset = storage::asset(env);
         if reward > 0 {
@@ -210,18 +222,14 @@ pub(crate) fn resolve_next(env: &Env, executor: Address) -> SettlementResult {
         }
         settled
     } else {
-        let settled =
-            vault_client.settle_withdrawal(
-                &current,
-                &request.owner,
-                &request.amount,
-                &executor,
-                &request.reward,
-            );
+        if request.reward > 0 {
+            transfer(env, &storage::asset(env), &current, &executor, request.reward);
+        }
+        let mut settled =
+            vault_client.settle_withdrawal(&current, &request.owner, &request.amount);
+        settled.reward = request.reward;
         match settled.status {
-            SettlementStatus::Settled => {
-                deliver_or_hold(env, &request.owner, settled.amount - settled.reward)
-            }
+            SettlementStatus::Settled => deliver_or_hold(env, &request.owner, settled.amount),
             SettlementStatus::Failed => {
                 transfer(env, &vault_address, &current, &request.owner, request.amount)
             }
@@ -269,6 +277,7 @@ pub(crate) fn skip_head(env: &Env, caller: Address) {
     } else {
         let current = env.current_contract_address();
         transfer(env, &storage::vault(env), &current, &request.owner, request.amount);
+        deliver_or_hold(env, &request.owner, request.reward);
     }
     events::LpRequestResolved {
         request_id: id,

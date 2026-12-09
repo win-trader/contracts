@@ -4,7 +4,8 @@ WinTrader perpetual DEX on Stellar Soroban. Liquidity providers deposit USDC
 into a vault and act as counterparty to leveraged long and short positions,
 priced by the protocol's own SEP-40 feed (`cex-feed`, a median of Binance and
 KuCoin publishers). Trader actions are two-phase: commit,
-then a permissionless keeper settles at a fresh price.
+then a keeper (the KEEPER role) settles at a fresh price. Liquidation and
+exits past a 300-second grace period are open to anyone.
 
 **Audit commit:** the tag `audit-2026-10-06` (not a `v*` tag; those publish to npm).
 
@@ -14,7 +15,7 @@ In scope, all under `contracts/`:
 
 | Crate | Role |
 |---|---|
-| `shared` | Types, constants, maths (`math.rs`, `fixed.rs`), per-config validation, shared events, the timelocked-upgrade trait, and the contract interfaces, including the SEP-40 price-feed client |
+| `shared` | Types, constants, maths (`math.rs`), per-config validation, shared events, the timelocked-upgrade trait, and the contract interfaces, including the SEP-40 price-feed client |
 | `config-manager` | Role registry, two-step admin transfer, upgrade timelock |
 | `market-governor` | Configuration proposals, timelocks, conservative fast path; installs into the PositionManager |
 | `position-manager` | Positions, pending actions, fees, funding, borrow, risk states, liquidation, ADL, settlement, LP accounting snapshot |
@@ -81,11 +82,15 @@ The network caps contract size at 131,072 bytes; the build fails above it.
 
 ## Tests
 
-192 tests (`cargo test --workspace`), including:
+199 tests (`cargo test --workspace`), including:
 
 - `position-manager/tests/spec_*.rs`: suites derived from the specification;
 - `tests/invariants.rs`: a seeded random walk over every protocol path that
-  reconciles cash, claims, aggregates and router escrow after every step;
+  reconciles cash, claims, aggregates and router escrow after every step, and
+  holds the LP share price to its stated bounds against a position-by-position
+  valuation;
+- `tests/lp_share_price.rs`: the share-price rule, its bounded errors, and
+  the attacks a one-sided price allowed;
 - `tests/threat_model.rs`, `tests/governor.rs`, `tests/review_findings.rs`:
   a regression test for every fixed finding;
 - `cex-feed/tests/feed.rs` and `position-manager/tests/cex_feed.rs`: the

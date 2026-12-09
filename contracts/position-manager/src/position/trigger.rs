@@ -96,7 +96,7 @@ fn execute(
     position_id: u64,
     take_profit: bool,
 ) -> ActionOutcome {
-    keeper_address.require_auth();
+    crate::auth::require_keeper(env, &keeper_address);
 
     let position = storage::get_position(env, position_id);
     let instruction = match if take_profit {

@@ -74,11 +74,11 @@ fn a_market_is_deregistered_only_when_nothing_is_owed_to_it() {
     w.observe(defaults::MIN_POSITION_LIFETIME, PRICE);
     c.settle_close(&w.keeper, &close);
 
-    let index_before = c.get_market(&w.market).receiver_backed_index_long;
+    let index_before = c.get_market(&w.market).long_pays_index;
     w.gov().deregister_market(&w.admin, &w.market);
     assert_eq!(c.active_markets().len(), 0, "out of the registry");
     assert_eq!(
-        c.get_market(&w.market).receiver_backed_index_long,
+        c.get_market(&w.market).long_pays_index,
         index_before,
         "but the record and its indices are retained (§7.18): rewinding one \
          would let a re-registration reprice a historical baseline"

@@ -1,13 +1,17 @@
-use soroban_sdk::{panic_with_error, Address, Env, Symbol, U256};
+use soroban_sdk::{panic_with_error, Address, Env, Symbol};
 
 use shared::constants::{BPS, INDEX_PRECISION, SECONDS_PER_DAY};
-use shared::{Market, PayerSide, Position, RemainderGroup};
+use shared::{Market, PayerSide, Position};
 
 use crate::errors::PositionManagerError;
 use crate::ledger::{Bucket, Ledger};
-use crate::window::{self, Segment};
-use crate::{events, math, storage};
+use crate::{events, math};
 
+/// The side with more open interest pays; the other side earns the same rate
+/// per dollar, and LPs keep what the larger side pays beyond that.
+///
+/// Open interest only changes after an accrual, so the rate is constant over
+/// the elapsed interval and `rate * elapsed` is exact.
 pub fn accrue(
     env: &Env,
     ledger: &mut Ledger,
@@ -20,165 +24,45 @@ pub fn accrue(
         return;
     }
     let elapsed = now - market.last_funding_checkpoint;
-    let half_life = storage::get_global_config(env).funding_half_life_seconds;
-    let window = window::integrate_funding_window_by_sign(
-        env,
-        market.long.base_exposure,
-        market.short.base_exposure,
-        market.skew_ema,
-        market.config.instant_weight_bps,
-        half_life,
-        market.config.max_funding_rate_bps_day,
-        elapsed,
-    );
-
-    for (index, segment) in window.segments().enumerate() {
-        let accrued = accrue_segment(env, ledger, market, segment);
-        if let (Some(a), Some(actor)) = (accrued, actor) {
-            events::emit_funding_checkpoint(
-                env,
-                market_id,
-                actor,
-                index as u32,
-                if segment.long_pays() {
-                    PayerSide::Long
-                } else {
-                    PayerSide::Short
-                },
-                a.receiver_backed_delta,
-                a.lp_backed_delta,
-                a.receiver_delta,
-                a.liability_delta,
-                window.ema_after,
-                elapsed,
-            );
-        }
-    }
-
-    market.skew_ema = window.ema_after;
-    market.current_payer_side = window.payer_side_at_end;
-    market.current_payer_rate = window.displayed_rate_at_end;
     market.last_funding_checkpoint = now;
-}
 
-struct SegmentAccrual {
-    receiver_backed_delta: i128,
-    lp_backed_delta: i128,
-    receiver_delta: i128,
-    liability_delta: i128,
-}
-
-fn accrue_segment(
-    env: &Env,
-    ledger: &mut Ledger,
-    market: &mut Market,
-    segment: &Segment,
-) -> Option<SegmentAccrual> {
-    let long_pays = segment.long_pays();
-    let (payer_size, payer_base, receiver_size, receiver_base) = if long_pays {
-        (
-            market.long.size_open_interest,
-            market.long.base_exposure,
-            market.short.size_open_interest,
-            market.short.base_exposure,
-        )
-    } else {
-        (
-            market.short.size_open_interest,
-            market.short.base_exposure,
-            market.long.size_open_interest,
-            market.long.base_exposure,
-        )
-    };
-    let zero = U256::from_u32(env, 0);
-    if payer_size == 0 || segment.funding_weight == zero {
-        return None;
+    let (side, rate) = payer(env, market);
+    let delta = math::mul_div_floor(env, rate, elapsed as i128, BPS * SECONDS_PER_DAY as i128);
+    if delta == 0 {
+        return;
     }
-
-    let carries = market.payer_remainders(long_pays).clone();
-
-    let receiver_weight = if receiver_size == 0 || receiver_base == 0 {
-        zero
-    } else if receiver_base >= payer_base {
-        segment.funding_weight.clone()
-    } else {
-        math::wide_mul_div_floor(env, &segment.funding_weight, receiver_base, payer_base)
-    };
-    let lp_weight = segment.funding_weight.sub(&receiver_weight);
-
-    let denominator = math::mul(env, INDEX_PRECISION, BPS * SECONDS_PER_DAY as i128);
-    let (receiver_payer_delta, receiver_payer_rem) = math::carried_div(
-        env,
-        &receiver_weight,
-        denominator,
-        carries.receiver_payer_remainder,
-    );
-    let (lp_payer_delta, lp_payer_rem) =
-        math::carried_div(env, &lp_weight, denominator, carries.lp_payer_remainder);
-
-    let receiver_backing_scaled = math::widen_mul(env, payer_size, receiver_payer_delta);
-    let (liability_delta, liability_rem) = math::carried_div(
-        env,
-        &receiver_backing_scaled,
-        INDEX_PRECISION,
-        carries.receiver_liability_remainder,
-    );
-    ledger.credit(env, Bucket::ReceiverFunding, liability_delta);
-    market.pending_receiver_funding =
-        math::add(env, market.pending_receiver_funding, liability_delta);
-
-    let (credit_delta, distribution_rem) = if receiver_size > 0 {
-        math::carried_div(
-            env,
-            &receiver_backing_scaled,
-            receiver_size,
-            carries.distribution_remainder,
-        )
-    } else {
-        (0, carries.distribution_remainder)
-    };
-
+    let long_pays = side == PayerSide::Long;
+    // The payer side is the larger one, so what it pays always covers this.
+    // Rounded up: a receiver's own credit rounds down.
+    let owed = math::index_value_ceil(env, market.side(!long_pays).size_open_interest, delta);
+    ledger.credit(env, Bucket::ReceiverFunding, owed);
+    market.pending_receiver_funding = math::add(env, market.pending_receiver_funding, owed);
     if long_pays {
-        market.receiver_backed_index_long = math::add(
-            env,
-            market.receiver_backed_index_long,
-            receiver_payer_delta,
-        );
-        market.lp_backed_index_long = math::add(env, market.lp_backed_index_long, lp_payer_delta);
-        market.receiver_index_short = math::add(env, market.receiver_index_short, credit_delta);
+        market.long_pays_index = math::add(env, market.long_pays_index, delta);
     } else {
-        market.receiver_backed_index_short = math::add(
-            env,
-            market.receiver_backed_index_short,
-            receiver_payer_delta,
-        );
-        market.lp_backed_index_short = math::add(env, market.lp_backed_index_short, lp_payer_delta);
-        market.receiver_index_long = math::add(env, market.receiver_index_long, credit_delta);
+        market.short_pays_index = math::add(env, market.short_pays_index, delta);
     }
-
-    let carries = market.payer_remainders_mut(long_pays);
-    carries.receiver_payer_remainder = receiver_payer_rem;
-    carries.lp_payer_remainder = lp_payer_rem;
-    carries.receiver_liability_remainder = liability_rem;
-    carries.distribution_remainder = distribution_rem;
-
-    Some(SegmentAccrual {
-        receiver_backed_delta: receiver_payer_delta,
-        lp_backed_delta: lp_payer_delta,
-        receiver_delta: credit_delta,
-        liability_delta,
-    })
+    if let Some(actor) = actor {
+        events::emit_funding_checkpoint(env, market_id, actor, side, delta, owed, elapsed);
+    }
 }
 
-// A distribution carry is only valid for the receiver size it was produced under (§4.5.1).
-pub fn reset_receiver_distribution_remainder(market: &mut Market, changed_side_is_long: bool) {
-    market
-        .payer_remainders_mut(!changed_side_is_long)
-        .distribution_remainder = 0;
-}
-
-pub fn cold_start(env: &Env, market: &mut Market) {
-    market.skew_ema = math::skew_frac(env, market.long.base_exposure, market.short.base_exposure);
+/// The paying side and its rate in bps per day, scaled by `INDEX_PRECISION`.
+fn payer(env: &Env, market: &Market) -> (PayerSide, i128) {
+    let skew = math::skew_frac(
+        env,
+        market.long.size_open_interest,
+        market.short.size_open_interest,
+    );
+    let rate = math::funding_rate(env, market.config.max_funding_rate_bps_day, skew);
+    let side = if rate == 0 {
+        PayerSide::None
+    } else if skew > 0 {
+        PayerSide::Long
+    } else {
+        PayerSide::Short
+    };
+    (side, rate)
 }
 
 pub fn verify_no_final_receiver_residue(env: &Env, ledger: &Ledger) {
@@ -187,45 +71,35 @@ pub fn verify_no_final_receiver_residue(env: &Env, ledger: &Ledger) {
     }
 }
 
-fn set_display(env: &Env, market: &mut Market, integral: i128) {
-    market.current_payer_side = if integral > 0 {
-        PayerSide::Long
-    } else if integral < 0 {
-        PayerSide::Short
-    } else {
-        PayerSide::None
-    };
-    market.current_payer_rate =
-        math::rate_from_integral(env, market.config.max_funding_rate_bps_day, integral);
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct PendingFees {
-    pub funding_paid_to_receivers: i128,
-    pub funding_paid_to_lps: i128,
+    pub funding_paid: i128,
     pub funding_received: i128,
     pub borrow: i128,
 }
 
+/// After open interest changed: show the new rate, and hand an empty
+/// market's rounding residue back to LPs.
 pub fn refresh_display(env: &Env, ledger: &mut Ledger, market: &mut Market) {
+    let (side, rate) = payer(env, market);
+    market.current_payer_side = side;
+    market.current_payer_rate = rate;
+    // A side with no positions has nothing in its sums. Written, not
+    // asserted: a defect here must never block a close.
+    for side in [&mut market.long, &mut market.short] {
+        if side.size_open_interest == 0 {
+            side.funding_snapshot_sum = 0;
+            side.borrow_snapshot_sum = 0;
+        }
+    }
     if market.long.size_open_interest == 0 && market.short.size_open_interest == 0 {
-        market.skew_ema = 0;
-        market.long_payer_remainders = RemainderGroup::default();
-        market.short_payer_remainders = RemainderGroup::default();
-        market.current_payer_side = PayerSide::None;
-        market.current_payer_rate = 0;
         let owed = market.pending_receiver_funding;
         if owed > 0 {
             let released = ledger.release(env, Bucket::ReceiverFunding, owed);
             market.pending_receiver_funding =
                 math::sub(env, market.pending_receiver_funding, released);
         }
-        return;
     }
-    let skew = math::skew_frac(env, market.long.base_exposure, market.short.base_exposure);
-    let integral =
-        math::integral_skew(env, skew, market.skew_ema, market.config.instant_weight_bps);
-    set_display(env, market, integral);
 }
 
 pub fn pending_fees(
@@ -234,20 +108,22 @@ pub fn pending_fees(
     position: &Position,
     market: &Market,
 ) -> PendingFees {
-    let indices = market.funding_indices(position.is_long);
-    // Round once from the index delta; rounding both ends can over-credit receivers.
-    let receiver_payer_delta = index_delta(
-        env,
-        indices.receiver_backed_payer,
-        position.receiver_payer_index_snapshot,
-    );
-    let lp_payer_delta = index_delta(env, indices.lp_backed_payer, position.lp_payer_index_snapshot);
-    let receiver_delta = index_delta(env, indices.receiver, position.receiver_index_snapshot);
+    let (pays, receives) = indices(position.is_long, market);
+    let paid = index_delta(env, pays, position.funding_paid_snapshot);
+    let received = index_delta(env, receives, position.funding_earned_snapshot);
     PendingFees {
-        funding_paid_to_receivers: math::index_value_ceil(env, position.size, receiver_payer_delta),
-        funding_paid_to_lps: math::index_value_ceil(env, position.size, lp_payer_delta),
-        funding_received: math::index_value_floor(env, position.size, receiver_delta),
+        funding_paid: math::index_value_ceil(env, position.size, paid),
+        funding_received: math::index_value_floor(env, position.size, received),
         borrow: crate::borrow::calculate_pending(env, ledger, position),
+    }
+}
+
+/// (the index this side pays on, the index it earns on)
+fn indices(is_long: bool, market: &Market) -> (i128, i128) {
+    if is_long {
+        (market.long_pays_index, market.short_pays_index)
+    } else {
+        (market.short_pays_index, market.long_pays_index)
     }
 }
 
@@ -259,11 +135,45 @@ pub fn index_delta(env: &Env, current: i128, snapshot: i128) -> i128 {
     delta
 }
 
+/// Take a position's terms out of its side's snapshot sums. Call before a
+/// settlement changes its size, risk units or snapshots (spec §6.13.1).
+pub fn detach(env: &Env, position: &Position, market: &mut Market) {
+    move_snapshot_terms(env, position, market, -1);
+}
+
+/// Put a position's terms into its side's snapshot sums, once its size, risk
+/// units and snapshots are final.
+pub fn attach(env: &Env, position: &Position, market: &mut Market) {
+    move_snapshot_terms(env, position, market, 1);
+}
+
+fn move_snapshot_terms(env: &Env, position: &Position, market: &mut Market, sign: i128) {
+    let funding = math::mul(env, position.size, position.funding_paid_snapshot);
+    let borrow = math::mul(env, position.risk_units, position.borrow_index_snapshot);
+    let side = market.side_mut(position.is_long);
+    side.funding_snapshot_sum = math::add(env, side.funding_snapshot_sum, sign * funding);
+    side.borrow_snapshot_sum = math::add(env, side.borrow_snapshot_sum, sign * borrow);
+}
+
+/// (funding, borrow) the side's positions have accrued and not yet paid,
+/// from its totals and snapshot sums.
+pub fn side_dues(env: &Env, ledger: &Ledger, market: &Market, is_long: bool) -> (i128, i128) {
+    let side = market.side(is_long);
+    let (pays, _) = indices(is_long, market);
+    let accrued = |total: i128, index: i128, snapshot_sum: i128| {
+        core::cmp::max(math::sub(env, math::mul(env, total, index), snapshot_sum), 0)
+            / INDEX_PRECISION
+    };
+    (
+        accrued(side.size_open_interest, pays, side.funding_snapshot_sum),
+        accrued(side.risk_units, ledger.borrow_index, side.borrow_snapshot_sum),
+    )
+}
+
 pub fn snapshot_funding_indices(position: &mut Position, market: &Market) {
-    let indices = market.funding_indices(position.is_long);
-    position.receiver_payer_index_snapshot = indices.receiver_backed_payer;
-    position.lp_payer_index_snapshot = indices.lp_backed_payer;
-    position.receiver_index_snapshot = indices.receiver;
+    let (pays, receives) = indices(position.is_long, market);
+    position.funding_paid_snapshot = pays;
+    position.funding_earned_snapshot = receives;
 }
 
 #[cfg(feature = "testutils")]
