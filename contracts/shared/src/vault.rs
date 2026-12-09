@@ -33,16 +33,9 @@ pub trait VaultInterface {
         assets: i128,
     ) -> SettlementResult;
 
-    /// Settle a matured withdrawal (request router only). Pays `reward` (capped at the
-    /// assets) to `executor` and the owner's assets to the router.
-    fn settle_withdrawal(
-        env: Env,
-        caller: Address,
-        owner: Address,
-        shares: i128,
-        executor: Address,
-        reward: i128,
-    ) -> SettlementResult;
+    /// Settle a matured withdrawal (request router only). Pays the owner's assets to
+    /// the router; the router pays the resolver from the request's prepaid reward.
+    fn settle_withdrawal(env: Env, caller: Address, owner: Address, shares: i128) -> SettlementResult;
 
     /// The live `keeper_lp_resolve_reward`.
     fn lp_resolve_reward(env: Env) -> i128;

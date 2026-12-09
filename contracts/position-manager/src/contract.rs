@@ -207,6 +207,10 @@ impl PositionManager for PositionManagerContract {
         mutation::create_close(env, position_id, acceptable_price)
     }
 
+    fn cancel_mutation(env: Env, position_id: u64) {
+        mutation::cancel_mutation(env, position_id)
+    }
+
     fn settle_decrease(env: Env, keeper: Address, action_id: u64) -> ActionOutcome {
         mutation::settle_decrease(env, keeper, action_id)
     }
@@ -474,8 +478,7 @@ impl PositionManagerContract {
         let ledger = storage::get_ledger(&env);
         let pending = funding::preview_pending_fees(&env, &ledger, &position, &market, now);
         shared::PendingFeesView {
-            funding_paid_to_receivers: pending.funding_paid_to_receivers,
-            funding_paid_to_lps: pending.funding_paid_to_lps,
+            funding_paid: pending.funding_paid,
             funding_received: pending.funding_received,
             borrow: pending.borrow,
         }

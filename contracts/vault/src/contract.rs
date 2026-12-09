@@ -255,7 +255,7 @@ impl VaultInterface for VaultContract {
             &env,
             assets,
             supply + SHARE_OFFSET,
-            s.vault_nav + NAV_OFFSET,
+            s.deposit_nav + NAV_OFFSET,
         );
         if shares <= 0 {
             return failed();
@@ -285,11 +285,9 @@ impl VaultInterface for VaultContract {
         caller: Address,
         owner: Address,
         shares: i128,
-        executor: Address,
-        reward: i128,
     ) -> SettlementResult {
         require_router(&env, &caller);
-        if shares <= 0 || reward < 0 || Base::balance(&env, &caller) < shares {
+        if shares <= 0 || Base::balance(&env, &caller) < shares {
             panic_with_error!(&env, VaultError::InvalidAmount);
         }
         if lp_paused(&env) {
@@ -332,17 +330,11 @@ impl VaultInterface for VaultContract {
             return failed();
         }
 
-        let reward = core::cmp::min(reward, assets);
-        let to_owner = assets - reward;
-
         Base::burn(&env, &caller, shares);
         let current = env.current_contract_address();
-        if reward > 0 {
-            transfer_asset(&env, &current, &executor, reward);
-        }
-        if to_owner > 0 {
+        if assets > 0 {
             // Via the router, which delivers or holds it for the owner.
-            transfer_asset(&env, &current, &caller, to_owner);
+            transfer_asset(&env, &current, &caller, assets);
         }
         let new_cash = cash(&env);
         PositionManagerClient::new(&env, &storage::position_manager(&env))
@@ -358,7 +350,7 @@ impl VaultInterface for VaultContract {
         SettlementResult {
             status: SettlementStatus::Settled,
             amount: assets,
-            reward,
+            reward: 0,
         }
     }
 

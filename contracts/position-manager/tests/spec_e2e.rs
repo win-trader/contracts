@@ -158,8 +158,7 @@ fn a_losing_close_charges_no_closing_fee() {
     // §3.8's waterfall with a zero closing fee: §9.13 bounds the fee by
     // payable price PnL, which is negative here.
     let expected = pos.stored_collateral + raw_pnl + fees.funding_received
-        - fees.funding_paid_to_receivers
-        - fees.funding_paid_to_lps
+        - fees.funding_paid
         - fees.borrow
         - REWARD;
     assert_eq!(
@@ -340,8 +339,7 @@ fn exposure_aggregates_track_live_positions_and_keep_no_dust() {
     p.assert_conserved("after closing one of two");
 }
 
-/// §9.5 — no cumulative index may decrease, including across a checkpoint
-/// taken while the skew EMA moves in the other direction.
+/// §9.5 — no cumulative index may decrease.
 #[test]
 fn cumulative_indices_never_decrease() {
     let p = Protocol::new();
@@ -350,19 +348,13 @@ fn cumulative_indices_never_decrease() {
 
     let mut previous = c.get_market(&p.market);
     for step in 0..6 {
-        // Alternate the price so the EMA has to move in both signed
-        // directions while the payment indices stay monotonic.
         let price = if step % 2 == 0 { usd(52_000) } else { usd(48_500) };
         p.observe(600, price);
         c.update_indices(&p.keeper, &p.market);
         let now = c.get_market(&p.market);
         for (label, then, next) in [
-            ("receiver_backed_long", previous.receiver_backed_index_long, now.receiver_backed_index_long),
-            ("receiver_backed_short", previous.receiver_backed_index_short, now.receiver_backed_index_short),
-            ("lp_backed_long", previous.lp_backed_index_long, now.lp_backed_index_long),
-            ("lp_backed_short", previous.lp_backed_index_short, now.lp_backed_index_short),
-            ("receiver_long", previous.receiver_index_long, now.receiver_index_long),
-            ("receiver_short", previous.receiver_index_short, now.receiver_index_short),
+            ("long_pays", previous.long_pays_index, now.long_pays_index),
+            ("short_pays", previous.short_pays_index, now.short_pays_index),
         ] {
             assert!(next >= then, "§9.5 — {label} decreased at step {step}");
             assert!(next >= 0, "§9.5 — every cumulative index is unsigned");
@@ -734,6 +726,8 @@ fn an_lp_deposit_and_withdrawal_round_trip_at_the_documents_conversion() {
     // assets" — which is a sweep, not the conversion this test is about.
     let held = p.shares(&lp);
     let leaving = held / 2;
+    // §7.17 — a withdrawal prepays its reward in the asset.
+    p.mint(&lp, reward);
     p.router_client().request_withdrawal(&lp, &leaving);
     p.observe(defaults::LP_REQUEST_DELAY_LOCAL, FILL);
     // §7.17 — escrowed shares stay in total supply until settlement, so this
@@ -747,8 +741,8 @@ fn an_lp_deposit_and_withdrawal_round_trip_at_the_documents_conversion() {
     assert_eq!(out.amount, assets, "§7.17 — mul_div_floor(shares, nav + 1, supply + SHARE_SCALE)");
     assert_eq!(
         p.cash(&lp),
-        assets - reward,
-        "§7.17 — the reward comes out of the assets the withdrawal releases"
+        assets,
+        "§7.17 — the reward was prepaid, so every released asset reaches the LP"
     );
     assert_eq!(p.cash(&executor), reward * 2);
     assert_eq!(

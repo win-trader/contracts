@@ -1,7 +1,7 @@
 # WinTrader Trading, Fees, and Settlement Specification
 
-> **Status (2026-10-05).** This specification predates several pre-audit
-> changes. Where it disagrees with the code, the code and the notes below win.
+> **Status (2026-12-07).** Where this specification disagrees with the code,
+> the code and the notes below win.
 >
 > - **Removed:** position increase (`b42e5fe`), the referral program
 >   (`5fad1d6`), and the contract-level `bump_*` TTL entry points (`03dee9b`;
@@ -67,7 +67,6 @@
   - [4.3 Per-market funding indices](#43-per-market-funding-indices)
   - [4.4 Position index snapshots](#44-position-index-snapshots)
   - [4.5 Accrual remainders](#45-accrual-remainders)
-  - [4.6 Funding EMA and exact window integration](#46-funding-ema-and-exact-window-integration)
   - [4.7 Global checkpoint](#47-global-checkpoint)
   - [4.8 Market checkpoint](#48-market-checkpoint)
   - [4.9 Checkpoint and mutation order](#49-checkpoint-and-mutation-order)
@@ -169,8 +168,8 @@
 - [11. End-to-end examples](#11-end-to-end-examples)
   - [11.1 Successful leveraged market open](#111-successful-leveraged-market-open)
   - [11.2 Market open rejected by slippage](#112-market-open-rejected-by-slippage)
-  - [11.3 Profitable close below the size-fee threshold](#113-profitable-close-below-the-size-fee-threshold)
-  - [11.4 Profitable close where the PnL fee dominates](#114-profitable-close-where-the-pnl-fee-dominates)
+  - [11.3 A small profitable close](#113-a-small-profitable-close)
+  - [11.4 A large profitable close](#114-a-large-profitable-close)
   - [11.5 Losing close](#115-losing-close)
   - [11.6 Increase and borrow-window reset](#116-increase-and-borrow-window-reset)
   - [11.7 Partial decrease](#117-partial-decrease)
@@ -178,7 +177,6 @@
   - [11.9 Liquidation after a violent price movement](#119-liquidation-after-a-violent-price-movement)
   - [11.10 Automatic deleveraging](#1110-automatic-deleveraging)
   - [11.11 Expired-order cleanup](#1111-expired-order-cleanup)
-  - [11.12 Funding window split at a sign change](#1112-funding-window-split-at-a-sign-change)
 - [12. Operational contract](#12-operational-contract)
   - [12.1 Collateral and share token requirements](#121-collateral-and-share-token-requirements)
   - [12.2 Pause semantics](#122-pause-semantics)
@@ -277,9 +275,10 @@ trader's execution bounds. The price must come from an observation sampled after
 the commitment. The protocol does not claim that this is the first oracle
 observation produced after the delay; enforcing a particular oracle round
 would require a separate round-assignment mechanism. What makes the first
-eligible observation the one that settles in practice is keeper competition,
-which is an assumption about the world rather than a rule — §12.8.1 states it
-and what bounds it when it fails.
+eligible observation the one that settles in practice is a prompt keeper:
+only accounts holding the keeper role may settle an order, so its owner cannot
+choose the moment. §12.8.1 states that assumption and what bounds it when it
+fails.
 
 A limit order waits for the market to reach a specified trigger. Reaching the
 trigger makes the order eligible for execution; it does not guarantee an exact
@@ -339,9 +338,18 @@ other obligations normally.
 
 ### 1.11 Keepers
 
-Keepers are independent accounts that settle pending orders, execute triggered
+Keepers are accounts that settle pending orders, execute triggered
 instructions, clean up expired orders, liquidate unsafe positions, and perform
-ADL. Anyone satisfying the action's requirements can act as a keeper.
+ADL.
+
+Settling an entry order, executing take-profit or stop-loss, and performing
+ADL require the `KEEPER` role. A trader therefore cannot settle their own
+order and so pick the observation that fills it. A decrease or close is
+keeper-only for a grace period of `KEEPER_GRACE_SECONDS` after it becomes
+executable; after that anyone may settle it, and its owner may cancel it, so
+leaving a position never depends on a keeper being available. Liquidation,
+expired-order cleanup, index checkpoints, and LP request resolution are open
+to any account.
 
 Each completed keeper action pays a configured fixed reward for that specific
 action. The reward comes from committed order collateral or position value,
@@ -422,7 +430,7 @@ day.
 Prices, collateral cash amounts, USD notionals, and base exposure use
 `PRICE_PRECISION`. With seven decimal places, one dollar or one whole unit is
 represented by `10,000,000`. Borrow and funding rates, cumulative indices,
-skew fractions, and decay factors use `INDEX_PRECISION` when fractional
+and skew fractions use `INDEX_PRECISION` when fractional
 precision beyond basis points is required.
 
 LP shares use six more decimal places than the collateral asset:
@@ -435,8 +443,9 @@ Time is measured in whole seconds. No fee uses ledger count or an assumed
 ledger duration as its time source.
 
 Every formula multiplies before it divides and retains the widest safe
-intermediate value. Repeated fractional accrual carries its remainder instead
-of discarding it. Floating-point arithmetic is never used.
+intermediate value. The global borrow index carries its division remainder
+between checkpoints instead of discarding it. Floating-point arithmetic is
+never used.
 
 #### 2.1.1 Integer widths and checked arithmetic
 
@@ -446,13 +455,13 @@ declared here rather than left to the implementation.
 | Kind of value | Stored as |
 |---|---|
 | Cash, size, base exposure, risk units | `i128` |
-| Cumulative indices, rates, decay factors, remainders | `u128` |
-| Signed skew and its EMA | `i128` |
+| Cumulative indices, rates, remainders | `u128` |
+| Signed skew | `i128` |
 | Timestamps, durations, counts, identifiers | `u64` |
 | Basis-point configuration | `u32` |
 
 Every product formed on the way to a division is computed in **256-bit**,
-regardless of how small its operands look. This is the contract for the four
+regardless of how small its operands look. This is the contract for the two
 helpers from §6:
 
 ```text
@@ -465,328 +474,37 @@ mul_div_floor(a, b, d):
 
 mul_div_ceil(a, b, d):
     as above with q = (p + d - 1) / d
-
-mul_div_trunc(a, b, d):           # signed operands, truncates toward zero
-    require d > 0
-    p = widen_256(a) * widen_256(b)
-    q = trunc_toward_zero(p / d)
-    require q fits the declared result width
-    return narrow_128(q)
-
-carried_div(n, d, r):
-    require d > 0
-    t = widen_256(n) + widen_256(r)
-    require t / d and t % d both fit their declared widths
-    return (narrow_128(t / d), narrow_128(t % d))
 ```
 
-`mul_div_trunc` is the helper for signed quantities: the signed skew of §3.4.1,
-the blend coefficient `B` of §4.6, and the decayed values derived from them.
-Its **divisor** is always positive; a signed quantity may appear as a factor
-but never as `d`. Dividing by a value that can be negative is written over
-magnitudes instead (§6.2.1's `d_star`).
-Truncation toward zero means the magnitude of a signed skew is never
-overstated, in either direction, which floor division would not give for a
-negative value.
-
-`carried_div` is the one helper whose numerator is **not** bounded by 128 bits.
-§6.2 passes it a funding weight that this section itself puts near `1e40`, so
-`n` is a 256-bit value that is already the output of a 256-bit product, and
-`widen_256(n)` is a no-op on it rather than a widening. Only `d`, the quotient,
-and the remainder are declared at 128 bits. An implementation that types the
-numerator as `u128` to match the other helpers overflows on the first funding
-checkpoint of a busy market.
+Both take non-negative operands. The one signed quantity, the skew of §3.4.1,
+is computed over its magnitude and has its sign applied afterwards.
 
 Every addition, subtraction, and standalone multiplication outside these
 helpers is checked and errors on overflow. An overflow is an unexpected
 failure under §8.9: it reverts, it is never a terminal business outcome, and
 no clamp or saturating operation may absorb it.
 
-A uniform 256-bit product is not paranoia. Three products in this
-specification exceed `u128` at configured parameter limits:
+A uniform 256-bit product is not paranoia. LP share minting forms
 
 ```text
-funding weight    max_funding_rate_bps_day * A^2 * elapsed
-                  1e4 * (1e14)^2 * 3.2e7  ~= 3.2e39   > 3.4e38
-                  formed from an INDEX_PRECISION-carried intermediate
-                  (§6.2.1) that reaches ~1.7e45 before its final division
-
-LP share minting  deposit_assets * (share_supply + SHARE_SCALE)
-                  1e16 * 1e22             = 1e38      ~ at the limit
-
-minimum borrow    risk_units * current_borrow_rate * min_borrow_fee_seconds
-                  1e16 * 2e18 * 900       = 1.8e37    within 20x of the limit
+deposit_assets * (share_supply + SHARE_SCALE)
+1e16 * 1e22 = 1e38
 ```
 
-The first overflows outright at the validated maximum funding rate. The other
-two survive today's defaults only by a margin small enough that a single
-parameter change could remove it. Computing every product in 256-bit and
-checking the narrowed quotient removes the whole class of question, and the
-narrowing check is what turns a would-be silent wrap into a revert.
+which is at the edge of `u128` and survives today's limits only by a margin
+small enough that a single parameter change could remove it. Computing every
+product in 256-bit and checking the narrowed quotient removes the whole class
+of question, and the narrowing check is what turns a would-be silent wrap
+into a revert.
 
-Two validation bounds exist to keep these quantities bounded at all, and are
+One validation bound exists to keep time-scaled quantities bounded, and is
 part of the arithmetic contract rather than economic policy:
 
 ```text
-min_borrow_fee_seconds <= 86,400
-min_position_lifetime  <= 86,400
+min_position_lifetime <= 86,400
 ```
 
-#### 2.1.2 Fixed-point transcendental primitives
-
-Funding integration needs `2^-x` and locating a funding sign change needs
-`log2`. Both are evaluated at `INDEX_PRECISION` and both are fully
-deterministic. Nothing else in this specification needs a transcendental: the
-borrow curve is a plain square (§6.14).
-
-`exp2_neg(x)` returns `2^-x` for `x >= 0`, with `x` and the result scaled by
-`INDEX_PRECISION`. Split `x` into its whole and fractional parts, `x = n + f`:
-
-```text
-2^-x = 2^-n * 2^-f
-```
-
-`f` is an `INDEX_PRECISION`-scaled integer representing the fraction `f / 1e14`
-in `[0, 1)`, and `b_i` is the `i`-th binary digit of that fraction, not a bit
-of the integer `f`. The digits come out by repeated doubling:
-
-```text
-function exp2_neg(x):
-    require x >= 0
-    n = x / INDEX_PRECISION
-    f = x % INDEX_PRECISION
-    if n >= 128:
-        return 0
-
-    result = INDEX_PRECISION
-    rem    = f
-    for i in 1 ..= 48:
-        rem = rem * 2
-        if rem >= INDEX_PRECISION:
-            rem = rem - INDEX_PRECISION
-            result = mul_div_floor(result, HALF_POW[i], INDEX_PRECISION)
-
-    return result >> n
-```
-
-The shift is applied **last**, after the fractional product, so the
-multiplications keep full precision and only one truncation is taken at the
-end. Shifting first would discard `n` bits of the mantissa before any of them
-were used.
-
-`HALF_POW[i]` is the `INDEX_PRECISION`-scaled constant `2^(-2^-i)`, truncated,
-a fixed table of 48 entries stored in the contract. The loop is bounded,
-branch-free in cost, and uses no division other than the helper's. The table is
-the one in §2.1.3.
-
-`log2(y)` for `y >= INDEX_PRECISION` returns its base-2 logarithm at
-`INDEX_PRECISION` by the mirror construction — integer part from the bit
-length, then one fraction bit at a time by repeated squaring of the normalized
-mantissa, again for 48 iterations:
-
-```text
-function log2(y):
-    require y >= INDEX_PRECISION
-
-    n = bit_length(y / INDEX_PRECISION) - 1
-    m = y >> n                       # normalized to [1, 2) at INDEX_PRECISION
-    result = n * INDEX_PRECISION
-
-    for i in 1 ..= 48:
-        m = mul_div_floor(m, m, INDEX_PRECISION)
-        if m >= 2 * INDEX_PRECISION:
-            m = m / 2
-            result = result + (INDEX_PRECISION >> i)
-
-    return result
-```
-
-`log2` exists here for one caller: locating the funding sign change `t_star`
-in §6.2.1. An earlier revision also raised utilization to a configurable power
-for the borrow curve, which needed a general `pow` built from both primitives.
-That exponent is now fixed at two and the curve is a single multiplication
-(§6.14), so `pow` is gone and `log2` is called once per funding window rather
-than on every action that moves the borrow rate.
-
-One further constant is required, by the window integral in §4.6:
-
-```text
-LN2 = 69,314,718,055,994          # ln(2) * INDEX_PRECISION, truncated
-```
-
-The declared tolerance, which §4.6 refers to, is:
-
-```text
-DECAY_TOLERANCE = 1e-12 relative
-```
-
-Each of the at most 48 multiplications truncates by less than one unit in
-`1e14`, so the accumulated relative error is below `48 / 1e14`, comfortably
-inside the declared bound. Every rounding in these primitives truncates, so
-the error is one-directional and a decay factor is never overstated.
-
-Three properties follow, and an implementation must test them directly:
-
-1. `exp2_neg` is monotonically non-increasing in `x`, and `exp2_neg(0)`
-   is exactly `INDEX_PRECISION`.
-2. Splitting an otherwise unchanged funding window into any number of
-   checkpoints reproduces the single-window result within
-   `checkpoint_count * DECAY_TOLERANCE` relative error. This is the concrete
-   form of invariant 10 in §4.14.
-3. The same inputs produce bit-identical outputs on every node. No step
-   consults a platform float, a transcendental library, or a wall-clock value.
-
-The funding sign change in §4.6 is located analytically rather than by search.
-`I(t) = A + B * d(t)` is monotonic across the window, so a crossing exists
-exactly when the two endpoints of that window disagree in sign:
-
-```text
-d_end    = exp2_neg(mul_div_floor(elapsed, INDEX_PRECISION, H))
-crossing = sign(A + B) != sign(A + mul_div_trunc(B, d_end, INDEX_PRECISION))
-```
-
-The endpoint at `elapsed` is what makes this test correct. Comparing `A + B`
-against `A` alone tests for a crossing on `[0, infinity)`, because `A` is the
-limit of `I(t)` rather than its value at the end of the window. A window whose
-EMA is still far from live skew satisfies that weaker test while its crossing
-lies hours beyond `elapsed`, and the window would then be split at a point
-outside itself.
-
-When the endpoint test passes, `A` and `B` have opposite signs, so `-A / B` is
-positive and is formed from magnitudes:
-
-```text
-d_star = mul_div_floor(abs(A), INDEX_PRECISION, abs(B))     # -A / B, in (d_end, 1)
-t_star = H * log2(mul_div_floor(INDEX_PRECISION, INDEX_PRECISION, d_star))
-                                      # INDEX_PRECISION-scaled seconds
-```
-
-`B` is negative for every **upward** crossing — a short-dominated history under
-a book that is now long — so writing `mul_div_trunc(-A, INDEX_PRECISION, B)`
-divides by a negative number, which §2.1.1's helper refuses. An earlier
-revision did exactly that, and because a failed checkpoint never advances, the
-first upward crossing froze its market permanently.
-
-`t_star` is kept at `INDEX_PRECISION` — seconds times `1e14` — and is **not**
-rounded to a whole second before the two subintervals are integrated. With
-`t_star` and `d_star` describing the same instant, the residual error is second
-order: the integrand `I(t)^2` vanishes at the crossing, so a small error in the
-crossing point perturbs each subinterval's contribution by an amount quadratic
-in that error. Rounding `t_star` to whole seconds while keeping `d_star` exact
-breaks that pairing and makes the error first order — up to one second of
-funding at the limit rate `A^2`, moved from one payer side to the other.
-
-Rounding can still place the computed crossing on or past a window boundary
-even though the endpoints disagree. That is not a split, and it is not an
-error:
-
-```text
-if d_star >= INDEX_PRECISION or t_star <= 0:
-    the end sign governs the whole window       # crossing rounds to the start
-else if d_star <= d_end or t_star >= elapsed * INDEX_PRECISION:
-    the start sign governs the whole window     # crossing rounds to the end
-```
-
-These branches replace `require`s. Every input to them is stored state plus
-elapsed time, so a check that reverted on them would revert identically at
-every later timestamp: a checkpoint that lands less than one second before a
-crossing, with whole-second `t_star`, froze its market in exactly that way.
-
-#### 2.1.3 Constants and conformance vectors
-
-`HALF_POW` is reference data, not a derivation an implementation may redo at a
-different precision. Every entry is `floor(INDEX_PRECISION * 2^(-2^-i))`:
-
-```text
-HALF_POW[ 1] = 70710678118654
-HALF_POW[ 2] = 84089641525371
-HALF_POW[ 3] = 91700404320467
-HALF_POW[ 4] = 95760328069857
-HALF_POW[ 5] = 97857206208770
-HALF_POW[ 6] = 98922801319397
-HALF_POW[ 7] = 99459942348363
-HALF_POW[ 8] = 99729605608547
-HALF_POW[ 9] = 99864711289097
-HALF_POW[10] = 99932332750265
-HALF_POW[11] = 99966160649624
-HALF_POW[12] = 99983078893192
-HALF_POW[13] = 99991539088661
-HALF_POW[14] = 99995769454843
-HALF_POW[15] = 99997884705049
-HALF_POW[16] = 99998942346931
-HALF_POW[17] = 99999471172067
-HALF_POW[18] = 99999735585684
-HALF_POW[19] = 99999867792754
-HALF_POW[20] = 99999933896355
-HALF_POW[21] = 99999966948172
-HALF_POW[22] = 99999983474084
-HALF_POW[23] = 99999991737042
-HALF_POW[24] = 99999995868520
-HALF_POW[25] = 99999997934260
-HALF_POW[26] = 99999998967130
-HALF_POW[27] = 99999999483565
-HALF_POW[28] = 99999999741782
-HALF_POW[29] = 99999999870891
-HALF_POW[30] = 99999999935445
-HALF_POW[31] = 99999999967722
-HALF_POW[32] = 99999999983861
-HALF_POW[33] = 99999999991930
-HALF_POW[34] = 99999999995965
-HALF_POW[35] = 99999999997982
-HALF_POW[36] = 99999999998991
-HALF_POW[37] = 99999999999495
-HALF_POW[38] = 99999999999747
-HALF_POW[39] = 99999999999873
-HALF_POW[40] = 99999999999936
-HALF_POW[41] = 99999999999968
-HALF_POW[42] = 99999999999984
-HALF_POW[43] = 99999999999992
-HALF_POW[44] = 99999999999996
-HALF_POW[45] = 99999999999998
-HALF_POW[46] = 99999999999999
-HALF_POW[47] = 99999999999999
-HALF_POW[48] = 99999999999999
-```
-
-Entries 46 through 48 are identical because `ln(2) / 2^i` drops below one unit
-in `1e14` at `i = 47`. They are kept so the loop bound matches the 46.5 bits of
-fraction that `INDEX_PRECISION` can represent, and so the table is indexable
-without a special case.
-
-The vectors below are the output of the algorithms exactly as specified in
-§2.1.2, not the mathematically exact values. Where they differ, the truncating
-algorithm is normative and an implementation must reproduce these integers
-bit for bit.
-
-`exp2_neg(x)`:
-
-| `x` as a decimal | `x` | `exp2_neg(x)` |
-|---|---|---|
-| `0` | `0` | `100000000000000` |
-| `0.5` | `50000000000000` | `70710678118654` |
-| `1` | `100000000000000` | `50000000000000` |
-| `2` | `200000000000000` | `25000000000000` |
-| `3.25` | `325000000000000` | `10511205190671` |
-| `10` | `1000000000000000` | `97656250000` |
-| `127` | `12700000000000000` | `0` |
-
-`exp2_neg(0.5 * IP)` and `exp2_neg(3.25 * IP)` happen to agree with the exact
-values to all 14 places. `log2` does not, and that is expected:
-
-`log2(y)`:
-
-| `y` as a decimal | `y` | `log2(y)` |
-|---|---|---|
-| `1` | `100000000000000` | `0` |
-| `2` | `200000000000000` | `100000000000000` |
-| `3` | `300000000000000` | `158496250072105` |
-| `4` | `400000000000000` | `200000000000000` |
-| `4.2` | `420000000000000` | `207038932789131` |
-| `10` | `1000000000000000` | `332192809488729` |
-
-`log2(3)` returns `158496250072105` against an exact `158496250072115`, low by
-ten units in `1.6e14`, or `6e-14` relative — inside `DECAY_TOLERANCE` and in
-the safe direction.
+#### 2.1.3 Conformance vectors
 
 The borrow curve of §6.14, at the initial rate parameters:
 
@@ -803,13 +521,25 @@ The rate column is `base_borrow_rate_bps_day * INDEX_PRECISION +
 max_variable_borrow_bps_day * mul_div_floor(u, u, INDEX_PRECISION)`, so it
 reads as bps per day at `INDEX_PRECISION`: `25` at zero utilization, `87.5` at
 half, `205.625` at the `8,500` bps capacity limit, and `275` at full. The
-`87.5` figure is the one §3.10 Example F, §11.4, and §11.8 use, and this table
-is where it comes from.
+`87.5` figure is the one §3.10, §11.4, and §11.8 use, and this table is where
+it comes from.
 
 Every entry is exact. `u` is a utilization in basis points scaled to
 `INDEX_PRECISION`, so it is a multiple of `1e10` and its square is a multiple
 of `1e6` — the division by `INDEX_PRECISION` has no remainder at any reachable
 utilization. A test may assert these values exactly.
+
+The funding curve of §3.4.2, at `max_funding_rate_bps_day = 80`:
+
+| Long size | Short size | `skew` | `funding_rate` | Payer |
+|---|---|---|---|---|
+| `100` | `100` | `0` | `0` | none |
+| `75` | `25` | `50000000000000` | `2000000000000000` | long |
+| `25` | `75` | `-50000000000000` | `2000000000000000` | short |
+| `100` | `0` | `100000000000000` | `8000000000000000` | long |
+
+The rate reads as bps per day at `INDEX_PRECISION`: `20` at a skew of one
+half and `80` on a one-sided book.
 
 ### 2.2 Physical vault cash
 
@@ -843,7 +573,8 @@ cash_lp_equity = max(physical_cash - non_lp_claims, 0)
 ```
 
 Cash LP equity is not the same as marked vault value. Open trader PnL must also
-be recognized when valuing LP shares, and it is recognized in one direction
+be recognized when valuing LP shares. For withdrawals, and for every gate
+that asks whether the vault is healthy, it is recognized in one direction
 only:
 
 ```text
@@ -861,27 +592,41 @@ value only when it is actually collected, at which point it is already in
 `cash_lp_equity` and needs no separate recognition. Uncollected future borrow
 and funding are excluded for the same reason.
 
-This is deliberately conservative, and the alternative was unsound. Capping an
-aggregate side loss by that side's aggregate stored collateral — recognizing
-`-min(abs(raw_side_pnl), side_stored_collateral)` — treats every position's
-collateral as available to cover every other position's loss. A side holding
-one healthy position with `$100` of collateral and one failing position with
-`$10` of collateral against a `$500` loss would recognize `$110` of collectible
-loss when only `$10` can ever be collected, because the healthy trader's
-collateral is theirs and will be returned to them.
+Recognizing nothing is the conservative rule for value leaving the vault: an
+LP cannot withdraw against unrealized trader losses that may never be
+collected, so there is no advantage in leaving while traders are underwater.
 
-Fixing that per position is not possible within the cost model of §4.1: the
-collectible amount is `min(loss_i, collateral_i)` per position, which moves
-continuously with price and cannot be a stored aggregate. Recognizing nothing
-is the only bounded rule that cannot overstate.
+For value entering the vault the conservative direction is the opposite one.
+A deposit priced at `marked_vault_nav` while traders are losing buys shares
+below their worth, and takes part of the uncollected loss from existing LPs
+when it is realized. A trader can manufacture that loss without risk by
+holding an equal long and short through a price move. Deposits are therefore
+priced against a second quantity that counts each losing side's loss up to
+the collateral standing behind that side:
 
-Two consequences follow. LP share price understates while traders are
-collectively losing, and steps up as those losses are realized rather than
-accruing smoothly, so a depositor during a trader drawdown gets slightly more
-shares than a mark-to-market valuation would give and a withdrawer slightly
-less. That asymmetry is the point: an LP cannot withdraw against unrealized
-trader losses that may never be collected, so there is no advantage in leaving
-while traders are underwater.
+```text
+collectible_side_loss = min(floor(max(-raw_side_pnl, 0)), side.stored_collateral_total)
+
+deposit_nav = marked_vault_nav + sum(collectible_side_loss)
+```
+
+The sum runs over both sides of every market with open exposure.
+`deposit_nav` is an upper estimate. Capping an aggregate side loss by the
+side's aggregate collateral treats every position's collateral as available
+to cover every other position's loss, which is not true position by
+position: a side holding one healthy position with `$100` of collateral and
+one failing position with `$10` of collateral against a `$500` loss counts
+`$110` when only `$10` can be collected. The exact amount is
+`min(loss_i, collateral_i)` per position, which moves continuously with
+price and cannot be a stored aggregate within the cost model of §4.1. The
+error is always in the direction of charging the depositor more, never of
+diluting existing LPs, and that is why this estimate is used for deposits and
+for nothing else.
+
+Two consequences follow. A withdrawal is priced as though no unrealized
+trader loss will be collected, and a deposit as though every loss a side's
+collateral could cover will be. Between the two prices there is nothing to
+capture by timing a request around a trader drawdown.
 
 A third quantity, free LP capital, measures cash that is not locked as risk
 backing:
@@ -946,7 +691,7 @@ Keeper rewards are paid directly from order escrow or position value and do
 not accumulate in a keeper reserve. LP revenue has no explicit claim bucket;
 leaving collected LP revenue in the residual is what credits LPs.
 
-Receiver-backed funding becomes an explicit claim when it accrues, before its
+Funding owed to receivers becomes an explicit claim when it accrues, before its
 eventual receiver touches the position. This guarantee can temporarily reduce
 cash LP equity before payer funding is collected. If claims exceed cash, the
 shortfall is:
@@ -959,8 +704,8 @@ vault_shortfall = max(non_lp_claims - physical_cash, 0)
 
 Position size is stable USD notional. Base exposure is the quantity of the
 underlying asset represented by that notional at execution. Both are stored
-because they answer different questions: size is the fee and margin base,
-while base exposure determines directional price PnL and market skew.
+because they answer different questions: size is the fee, margin, and funding
+base, while base exposure determines directional price PnL.
 
 For execution price `price`:
 
@@ -972,7 +717,7 @@ short_base_exposure = ceil(size * PRICE_PRECISION / price)
 Long exposure rounds down and short exposure rounds up so conversion rounding
 cannot give the trader free PnL. A market side aggregates both size and base
 exposure, allowing market-level PnL and skew to be calculated without reading
-individual positions.
+individual positions. Skew is measured over size (§3.4.1).
 
 Base is fixed at open from the size and execution price, and a partial
 decrease removes it proportionally. A position therefore represents its entry
@@ -1054,13 +799,12 @@ effective_collateral =
       stored_collateral
     + payable_pnl
     + pending_funding_received
-    - pending_receiver_backed_funding_owed
-    - pending_lp_backed_funding_owed
+    - pending_funding_owed
     - pending_borrow
 ```
 
-Pending borrow includes the active minimum-borrow floor. Each pending amount is
-calculated from current indices without first changing stored collateral.
+Each pending amount is calculated from current indices without first changing
+stored collateral.
 
 `payable_pnl` here is the recognized amount of §2.8 — raw PnL after the side's
 stored hard-cap factor — and never the payment-time cash limit. Health is a
@@ -1117,7 +861,7 @@ Rounding never favours the trader. The consistent direction is:
 | Funding owed | Up |
 | Funding received | Down |
 | Opening fee | Up |
-| Closing-fee components | Up before their caps |
+| Closing fee | Up before its cap |
 | LP revenue shares | Down |
 | LP shares minted for a deposit | Down |
 | Assets paid for an LP withdrawal | Down |
@@ -1157,9 +901,8 @@ monotonic index is an invariant violation. A floor or cap must never hide it.
 
 The system stores a value only when it cannot be reconstructed safely and
 efficiently from authoritative state. Stored values include ownership claims,
-position and market exposure, cumulative indices and their remainders,
-position index snapshots, active borrow minima, order state, risk-state
-latches, and configuration.
+position and market exposure, cumulative indices, the borrow index remainder,
+position index snapshots, order state, risk-state latches, and configuration.
 
 The following values are derived when needed and are not independent sources
 of truth:
@@ -1167,7 +910,7 @@ of truth:
 - physical cash;
 - total non-LP claims;
 - cash LP equity and vault shortfall;
-- marked vault NAV and LP share price;
+- marked vault NAV, deposit NAV, and LP share price;
 - required risk backing and free LP capital;
 - utilization and the next borrow rate;
 - raw and payable PnL;
@@ -1242,45 +985,29 @@ Opening-fee revenue is shared by LPs and the protocol as defined in §3.7. Keepe
 ### 3.2 Closing fee
 
 The closing fee applies only when an action removes exposure and realizes
-positive payable price PnL. It has no market-skew component. Its target is the
-larger of a size-based component and a PnL-based component:
+positive payable price PnL. It is a share of that profit and nothing else: it
+has no size-based component and no market-skew component, so a close that
+made no price profit pays no closing fee.
+
+The initial per-market rate is:
 
 ```text
-target_closing_fee = max(size_fee, pnl_fee)
-```
-
-The initial per-market rates are:
-
-```text
-close_size_fee_bps = 5       # 0.05% of size removed
-close_pnl_fee_bps  = 1,000   # 10% of payable realized price PnL
+close_pnl_fee_bps = 1,000   # 10% of payable realized price PnL
 ```
 
 A voluntary full close, partial decrease, take-profit, or stop-loss can pay the
 fee. Liquidation and ADL never pay it. Funding, borrow, and keeper rewards are
 separate obligations whether or not a closing fee is collected.
 
-#### 3.2.1 Size-based component
-
-The size component is based on the notional exposure removed by the action:
+#### 3.2.2 Profit share
 
 ```text
-size_fee = ceil(size_removed * close_size_fee_bps / BPS)
-```
-
-This component establishes the profit threshold a trade must clear before the
-trader retains price profit. It is calculated even for a small winning close,
-but it can only be collected from eligible settlement profit. It is zero as a
-charged fee when payable price PnL is zero or negative.
-
-#### 3.2.2 PnL-based component
-
-The PnL component shares in the position's payable realized price profit:
-
-```text
-pnl_fee = ceil(
-    positive_payable_price_pnl * close_pnl_fee_bps / BPS
-)
+if payable_price_pnl <= 0:
+    nominal_closing_fee = 0
+else:
+    nominal_closing_fee = ceil(
+        payable_price_pnl * close_pnl_fee_bps / BPS
+    )
 ```
 
 The base is price PnL after any hard-cap payout factor. It is not reduced
@@ -1288,25 +1015,11 @@ again by the payment-time cash limit, which applies to the transfer rather
 than to the amount recognized.
 
 Funding received does not create eligibility for a closing fee, and neither
-stored collateral nor added collateral is part of this fee base.
-
-The PnL component lets protocol revenue grow with a large win even after the
-size threshold has been cleared.
+stored collateral nor added collateral is part of this fee base. Because
+`close_pnl_fee_bps <= BPS`, the nominal fee never exceeds the price profit it
+is taken from.
 
 #### 3.2.3 Profit cap
-
-The nominal fee can consume positive price PnL but cannot turn that price PnL
-negative:
-
-```text
-if payable_price_pnl <= 0:
-    nominal_closing_fee = 0
-else:
-    nominal_closing_fee = min(
-        payable_price_pnl,
-        max(size_fee, pnl_fee)
-    )
-```
 
 Funding, borrow, and the applicable keeper reward are senior to the closing
 fee. The closing fee may consume only profit remaining from the current
@@ -1317,8 +1030,7 @@ profit_after_senior_items = max(
     0,
       payable_price_pnl
     + funding_received
-    - receiver_backed_funding_owed
-    - lp_backed_funding_owed
+    - funding_owed
     - borrow_fee
     - keeper_reward
 )
@@ -1331,25 +1043,24 @@ closing_fee = min(
 
 Funding received offsets senior obligations before those obligations reduce
 eligible price profit; it never increases the fee above `nominal_closing_fee`,
-which is itself capped by payable price PnL. Under this source-attribution rule,
+which is itself bounded by payable price PnL. Under this source-attribution rule,
 the fee remains a debit from price profit rather than from the funding credit.
-This second cap protects the position's pre-existing collateral. If the
-nominal closing fee is `$50` but senior settlement items leave only `$20` of
-current settlement profit, the collected closing fee is `$20`. The unpaid
-`$30` is waived. It is not a receivable and never becomes bad debt.
+This cap protects the position's pre-existing collateral. If the nominal
+closing fee is `$50` but senior settlement items leave only `$20` of current
+settlement profit, the collected closing fee is `$20`. The unpaid `$30` is
+waived. It is not a receivable and never becomes bad debt.
 
 #### 3.2.4 Partial decreases
 
-A partial decrease uses only the size and payable price PnL realized by the
-removed portion:
+A partial decrease uses only the payable price PnL realized by the removed
+portion:
 
 ```text
-size_fee = ceil(size_removed * close_size_fee_bps / BPS)
-pnl_fee  = ceil(positive_payable_pnl_removed * close_pnl_fee_bps / BPS)
+nominal_closing_fee = ceil(positive_payable_pnl_removed * close_pnl_fee_bps / BPS)
 ```
 
-The same profit and senior-item caps then apply. No closing fee is calculated
-from the unrealized PnL of the exposure that remains open. Collected revenue is
+The same senior-item cap then applies. No closing fee is calculated from the
+unrealized PnL of the exposure that remains open. Collected revenue is
 distributed immediately; no part of the fee remains attached to the surviving
 position.
 
@@ -1360,17 +1071,16 @@ it on risk units, regardless of direction, leverage, collateral, entry price,
 or whether the position is profitable:
 
 ```text
-actual_borrow = ceil(
+pending_borrow = ceil(
     risk_units * (current_borrow_index - borrow_index_snapshot)
     / INDEX_PRECISION
 )
-
-pending_borrow = max(actual_borrow, stored_minimum_borrow_fee)
 ```
 
 `borrow_index_snapshot` is the global borrow index at the start of the
 position's current borrow window. A negative index delta is an invariant
-violation and must be rejected before the minimum is applied.
+violation and must be rejected. There is no minimum charge: a position pays
+for exactly the time it was open.
 
 Borrow revenue is collected only to the extent the position can pay it. The
 collected amount is distributed 90% to LPs and 10% to the protocol by default.
@@ -1413,37 +1123,6 @@ The rate is piecewise constant between state changes. Time already elapsed is
 always accrued with the previously stored rate. A mutation that changes risk
 units or LP cash equity refreshes the rate only for future time.
 
-#### 3.3.2 Minimum borrow duration
-
-Each borrow window quotes a monetary minimum equivalent to holding the
-resulting exposure for a configured number of seconds at the rate present when
-the window begins:
-
-```text
-min_borrow_fee_seconds = 900  # initial global default: 15 minutes
-
-stored_minimum_borrow_fee = ceil(
-    resulting_risk_units
-    * borrow_rate_at_reset_bps_day
-    * min_borrow_fee_seconds
-    / (BPS * SECONDS_PER_DAY)
-)
-```
-
-When the stored borrow rate is represented at `INDEX_PRECISION`, the equivalent
-integer formula includes `INDEX_PRECISION` in the denominator.
-
-The minimum is a floor, not an additional charge. Actual accrual satisfies it:
-
-```text
-pending_borrow = max(actual_borrow, stored_minimum_borrow_fee)
-```
-
-The monetary quote is fixed for that borrow window. Later changes to
-utilization do not retroactively change its minimum, while actual borrow
-continues to accrue through the global index at each rate that applied over
-time.
-
 #### 3.3.3 Borrow-window resets
 
 An open starts the first borrow window. Every partial decrease
@@ -1451,22 +1130,18 @@ settles the old window for the complete position and starts a new one:
 
 ```text
 1. Accrue the global borrow index using the old rate.
-2. Calculate max(actual borrow, stored minimum).
+2. Calculate pending borrow from the index delta.
 3. Deduct that full amount from existing stored position collateral.
 4. Apply the size mutation and update total risk units.
 5. Refresh the global borrow rate from the resulting vault state.
-6. Reset the position's borrow debt to the current index.
-7. Quote a new monetary minimum for the full resulting risk units.
+6. Set the position's borrow snapshot to the current index.
 ```
 
-The previous window does not carry a tranche, proportional remainder, or
-minimum into the new one. A decrease deliberately begins a fresh minimum for
-the entire position that remains.
+The previous window carries nothing into the new one.
 
-A collateral-only addition does not settle borrow, retake the borrow snapshot,
-or quote a new minimum because it does not change exposure. A full close,
-liquidation, or ADL settles the current window but creates no replacement
-window.
+A collateral-only addition does not settle borrow or retake the borrow
+snapshot because it does not change exposure. A full close, liquidation, or
+ADL settles the current window but creates no replacement window.
 
 A voluntary size mutation cannot leave an underfunded position open. If its
 existing collateral cannot cover the completed borrow window and other senior
@@ -1474,149 +1149,92 @@ obligations, the action is rejected and the position must be liquidated.
 
 ### 3.4 Funding
 
-Funding prices directional imbalance. It transfers value from the side whose
-exposure follows the market's accumulated skew to the traders who offset that
-exposure and to LPs who remain exposed to the unmatched part.
+Funding prices directional imbalance. The side of a market with more open
+interest pays a rate on its size; the side with less earns the same rate on
+its size; LPs, who are the counterparty for the part no trader offsets, keep
+the difference.
 
 Funding is not protocol revenue. It uses position size as its fee base, can be
 paid or received, and is the only signed fee component from the trader's point
-of view.
+of view. Because both sides see one rate per unit of size, a position on the
+lighter side can be quoted a daily amount it is paid for staying open.
 
 #### 3.4.1 Signed skew
 
-The live skew of a market is calculated from long and short base exposure:
+The skew of a market is calculated from long and short size open interest:
 
 ```text
-if long_base + short_base == 0:
+if long_size + short_size == 0:
     signed_skew = 0
 else:
-    signed_skew =
-        (long_base - short_base)
-        * INDEX_PRECISION
-        / (long_base + short_base)
+    magnitude = floor(
+        abs(long_size - short_size) * INDEX_PRECISION
+        / (long_size + short_size)
+    )
+    signed_skew = magnitude with the sign of (long_size - short_size)
 ```
 
-Positive skew means long exposure dominates; negative skew means short
-exposure dominates. Funding uses the sign. Any unsigned skew quantity used for
-monitoring is distinct and does not select a fee tier.
+Positive skew means long size dominates; negative skew means short size
+dominates. Size is used rather than base exposure so that the paying side is
+always the side with at least as much of the funding base as the receiving
+side (§9.4).
 
-#### 3.4.2 EMA memory
+#### 3.4.2 Rate
 
-Funding blends live skew with an exponentially decaying history so a brief book
-change cannot immediately erase or reverse the economic incentive.
-
-For one interval during which live skew `S` is constant:
+The rate is quadratic in the skew:
 
 ```text
-H = funding_half_life_seconds
-w = instant_weight_bps / BPS
-d(t) = 2^(-t / H)
-
-E(t) = S + (E0 - S) * d(t)
-I(t) = w * S + (1 - w) * E(t)
+funding_rate = floor(
+    floor(max_funding_rate_bps_day * INDEX_PRECISION
+          * abs(signed_skew) / INDEX_PRECISION)
+    * abs(signed_skew) / INDEX_PRECISION
+)
 ```
 
-`E0` is the skew EMA at the beginning of the interval and `I(t)` is the blended
-integral skew that drives funding. Initial defaults are a 12-hour half-life and
-30% instant weight:
-
-```text
-funding_half_life_seconds = 43,200
-instant_weight_bps        = 3,000
-```
-
-When the first position opens into an empty market, the EMA is seeded from the
-new live skew rather than zero. When the whole market becomes empty, the EMA
-and its unassigned remainders are reset to zero.
+`funding_rate` is in basis points per day at `INDEX_PRECISION`. The initial
+per-market maximum is 80 bps per day. Mild imbalance is therefore cheap, while
+a severely one-sided book becomes expensive quickly; a one-sided book pays
+the maximum.
 
 #### 3.4.3 Payer determination
 
-The payer rate is quadratic in the blended skew:
-
 ```text
-funding_rate_bps_day(t) =
-    max_funding_rate_bps_day
-    * (I(t) / INDEX_PRECISION)^2
+funding_rate == 0  => no funding accrues
+signed_skew > 0    => longs pay, shorts earn
+signed_skew < 0    => shorts pay, longs earn
 ```
 
-The initial per-market maximum is 80 bps per day. Mild imbalance is therefore
-cheap, while a severely one-sided book becomes expensive quickly.
+The rate has no memory. It depends only on the open interest that stands now,
+and open interest changes only inside an operation that first brings funding
+current (§4.9). The rate is therefore constant over every accrual interval,
+and `rate * elapsed` is exact: no interval is ever split, and a change of
+paying side takes effect from the operation that caused it.
 
-The payer side at each instant is determined by the sign of blended skew:
+#### 3.4.4 What each side pays and earns
 
-```text
-I(t) > 0  => longs pay at time t
-I(t) < 0  => shorts pay at time t
-I(t) = 0  => no funding accrues at time t
-```
-
-The current larger side alone does not decide who pays. After a trader balances
-the book, the previous dominant side can continue paying while the EMA decays,
-which rewards the trader who supplied the balancing exposure.
-
-If `I(t)` crosses zero during a checkpoint interval, the interval is split at
-the crossing. The positive and negative subintervals accrue to their respective
-payer-side indices. The protocol must never select one payer for the complete
-interval from the sign of an integrated linear average, because that would
-assign funding generated on one side of the crossing to the other side.
-
-Because the funding rate changes continuously as the EMA decays, the interval
-is integrated in closed form. With:
+One cumulative index per paying side records the funding accrued per unit of
+size. At the position boundary each amount is rounded once from its index
+delta since the position's snapshot:
 
 ```text
-A  = S
-B  = (1 - w) * (E0 - S)
-d  = 2^(-elapsed / H)
-J1 = H / ln(2)     * (1 - d)
-J2 = H / (2 ln(2)) * (1 - d^2)
-```
-
-the quadratic weight is:
-
-```text
-integral of I(t)^2 =
-    A^2 * elapsed + 2*A*B*J1 + B^2*J2
-```
-
-This makes the economic result depend on the actual interval rather than how
-often an unchanged market happens to be checkpointed.
-
-#### 3.4.4 Receiver-backed and LP-backed funding
-
-The payer flow is divided according to how much opposing base exposure exists:
-
-```text
-receiver_fraction = min(1, receiver_base / payer_base)
-lp_fraction       = 1 - receiver_fraction
-```
-
-The receiver-backed portion goes to positions on the opposing side. The
-LP-backed portion belongs to LP residual equity because LPs remain the
-counterparty for payer exposure that no trader offsets.
-
-Separate indices track payer obligations backed by receivers, payer
-obligations backed by LPs, and receiver credits. At the position boundary, each
-rounded once from its index delta since the position's snapshot:
-
-```text
-funding_owed_to_receivers = ceil(
-    size * payer_receiver_index_delta / INDEX_PRECISION
-)
-
-funding_owed_to_lps = ceil(
-    size * payer_lp_index_delta / INDEX_PRECISION
+funding_owed = ceil(
+    size * own_side_pays_index_delta / INDEX_PRECISION
 )
 
 funding_received = floor(
-    size * receiver_index_delta / INDEX_PRECISION
+    size * other_side_pays_index_delta / INDEX_PRECISION
 )
 ```
 
-Receiver credits round down and payer obligations round up.
+Receiver credits round down and payer obligations round up. A position that
+was on the paying side for part of its life and the earning side for the rest
+has both amounts.
 
-Receiver-backed funding is guaranteed when it accrues. It immediately becomes
-an explicit vault liability and is collected before LP-backed funding and
-borrow. LP-backed funding is recognized as LP revenue only when collected.
+The amount owed to the earning side is guaranteed when it accrues. It
+immediately becomes an explicit vault liability (§2.5), taken from LP residual
+equity. Everything the paying side then pays is LP equity when collected: the
+part that matches the liability restores what was set aside, and the part
+beyond it — the paying side's excess size at the same rate — is what LPs keep.
 Funding never creates protocol or keeper revenue.
 
 ### 3.5 Fixed keeper rewards
@@ -1651,9 +1269,8 @@ The reward is an execution cost, not protocol revenue. It is transferred to
 the keeper rather than accumulated in a reserve or shared with LPs or the
 protocol.
 
-Four kinds of payment are capped at what their source holds and complete
+Three kinds of payment are capped at what their source holds and complete
 anyway: the failure reward on a position action (§7.0),
-`keeper_lp_resolve_reward` on a request worth less than the reward,
 `keeper_liquidation_reward` (§9.10), and the reward of a **terminal exit** — a
 voluntary close, take-profit, stop-loss, or ADL — which is capped at the
 position's stored collateral once its profit has been credited. Each pays for
@@ -1722,7 +1339,7 @@ reward.
 
 #### 3.5.8 Expiry cleanup
 
-Permissionless cleanup of an expired order pays `keeper_expiry_reward` from
+Cleanup of an expired order is open to any account and pays `keeper_expiry_reward` from
 the order's escrow and refunds the remainder to the owner. Entry-order creation
 must ensure the committed collateral can fund this reward.
 
@@ -1805,21 +1422,20 @@ not pay.
 
 Settlement uses a fixed priority so a shortfall always reaches the least
 protected claim first. Positive funding and payable profit are credited before
-charges are collected. Receiver-backed funding has the highest payment
-priority because it was guaranteed when accrued.
+charges are collected. Funding owed is collected first among the charges
+because the part of it owed to the other side was guaranteed when it accrued.
 
 For a decrease, close, take-profit, or stop-loss, the economic order is:
 
 ```text
 0. Credit funding received.
 1. Credit positive payable price PnL, if any.
-2. Collect receiver-backed funding owed.
+2. Collect funding owed.
 3. Apply negative payable price PnL, if any.
-4. Collect LP-backed funding owed.
-5. Collect the completed borrow window.
-6. Pay the fixed keeper reward.
-7. Collect the closing fee from remaining current settlement profit only.
-8. Leave residual value in the surviving position or pay it to the trader.
+4. Collect the completed borrow window.
+5. Pay the fixed keeper reward.
+6. Collect the closing fee from remaining current settlement profit only.
+7. Leave residual value in the surviving position or pay it to the trader.
 ```
 
 On a decrease that leaves a position open, previously accrued
@@ -1862,12 +1478,13 @@ LPs are the residual backstop. In particular, LP equity absorbs:
 
 - trader profit paid by the vault;
 - negative position equity that remains after collateral is exhausted;
-- unpaid guaranteed receiver-backed funding;
+- funding guaranteed to receivers that the paying position could not pay;
 - a liquidation reward after a price gap, to the extent LP equity exists; and
 - accounting residue assigned to the vault residual.
 
-Uncollected LP-backed funding and borrow are not recorded as earned revenue.
-They are forgone revenue rather than additional cash debt. An uncollectible
+Uncollected borrow, and uncollected funding beyond what was guaranteed to
+receivers, are not recorded as earned revenue. They are forgone revenue
+rather than additional cash debt. An uncollectible
 closing fee is waived by definition. Protocol claims are created
 only from fees actually collected.
 
@@ -1895,95 +1512,57 @@ initial_position_collateral = $5,099.75
 If the opening-fee rate were later configured to 5 bps, the same open would
 pay `$50` and begin with `$5,049.75` of position collateral.
 
-#### Example B: size fee consumes a small win
+#### Example D: a profitable close
 
-A `$100,000` position closes with `$30` of payable price profit and no senior
-items for this simplified example:
-
-```text
-size_fee             = $100,000 * 0.05% = $50
-pnl_fee              = $30 * 10%        = $3
-target_closing_fee   = max($50, $3)     = $50
-nominal_closing_fee  = min($30, $50)    = $30
-price profit retained                     $0
-```
-
-The fee consumes the win but does not touch original collateral.
-
-#### Example C: profit exceeds the size threshold
-
-The same position closes with `$60` of payable price profit:
+A `$100,000` position closes with `$2,000` of payable price profit and no
+senior items for this simplified example:
 
 ```text
-size_fee             = $50
-pnl_fee              = $6
-closing_fee          = $50
-price profit retained = $10
-```
-
-If the position closes at a loss, the closing fee is zero.
-
-#### Example D: the PnL component dominates
-
-The same position closes with `$2,000` of payable price profit:
-
-```text
-size_fee             = $50
-pnl_fee              = $200
-closing_fee          = $200
+closing_fee           = $2,000 * 10% = $200
 price profit retained = $1,800
 ```
 
+A `$30` win pays `$3`. If the position closes at a loss, or exactly flat, the
+closing fee is zero.
+
 #### Example E: senior items reduce the closing fee
 
-A position has `$60` of payable price profit and a `$50` nominal closing fee.
-Funding, borrow, and the keeper reward consume `$40` of the current settlement
-profit:
+A position has `$600` of payable price profit and therefore a `$60` nominal
+closing fee. Funding, borrow, and the keeper reward consume `$580` of the
+current settlement profit:
 
 ```text
 profit_after_senior_items = $20
-closing_fee = min($50, $20) = $20
+closing_fee = min($60, $20) = $20
 profit retained after all items            $0
 ```
 
-The remaining `$30` of nominal closing fee is waived; stored collateral is not
+The remaining `$40` of nominal closing fee is waived; stored collateral is not
 used to collect it.
 
-#### Example F: minimum borrow duration
+#### Example G: funding
 
-A `$100,000` position in a market with a 10% risk factor has `$10,000` of risk
-units. At 87.5 bps per day on risk units and a 15-minute minimum:
-
-```text
-minimum_borrow_fee =
-    $10,000 * 0.875% * 15 / 1,440
-  = $0.9114584 after rounding up
-```
-
-If actual index accrual for the window is `$0.20`, the position pays
-`$0.9114584`. If actual accrual is `$2.00`, it pays `$2.00`.
-
-#### Example G: funding split
-
-A settled market has long and short base exposures in a 4:1 ratio, equivalent
-at the common price to `$400,000` long and `$100,000` short. Its blended skew
-magnitude is `0.6`. With `$400,000` of payer size and an 80-bps maximum, the
-quadratic payer rate is 28.8 bps per day and longs pay `$1,152` per day:
+A market has `$400,000` of long size and `$100,000` of short size. Its skew is
+`0.6`. With an 80-bps maximum, the quadratic rate is 28.8 bps per day. Longs
+pay it and shorts earn it:
 
 ```text
-receiver_fraction = $100,000 / $400,000 = 25%
-to short receivers = $288
-to LPs             = $864
-to protocol        = $0
-to keepers         = $0
+longs pay          $400,000 * 0.288% = $1,152 per day
+shorts earn        $100,000 * 0.288% = $288 per day
+LPs keep           $864 per day
+to protocol        $0
+to keepers         $0
 ```
+
+A `$10,000` short in this market is paid `$28.80` per day for as long as the
+open interest stands as it is.
 
 ## 4. Index and checkpoint system
 
 Borrow and funding accrue continuously in economic terms, but the protocol
 cannot update every open position every second. Cumulative indices convert that
 unbounded task into constant work: time advances one global borrow accumulator
-and a bounded set of accumulators for the affected market, while each position
+and two funding accumulators for the affected market, while each position
 stores only the accumulator values from its last accounting boundary.
 
 ### 4.1 Why indices are necessary
@@ -2002,7 +1581,7 @@ funding index base  = position size
 
 A position's pending amount is the current cumulative index value for its fee
 base minus the debt value recorded at its previous boundary. Opening,
-increasing, decreasing, and settling one position therefore remain independent
+decreasing, and settling one position therefore remain independent
 of the total number of positions.
 
 Indices also separate time from mutation. First, the index advances for the
@@ -2050,104 +1629,86 @@ after an empty period.
 
 ### 4.3 Per-market funding indices
 
-Funding depends on one market's directional exposure, so each market has its
-own indices. Each side can be a payer in one interval and a receiver in another.
-The market therefore stores three cumulative indices for each side:
+Funding depends on one market's open interest, so each market has its own
+indices. Each side can pay in one interval and earn in another. The market
+therefore stores one cumulative index for each paying side:
 
 | Index | Meaning |
 |---|---|
-| `receiver_backed_payer_index_long` | Receiver-guaranteed funding owed by longs |
-| `receiver_backed_payer_index_short` | Receiver-guaranteed funding owed by shorts |
-| `lp_backed_payer_index_long` | LP-backed funding owed by longs |
-| `lp_backed_payer_index_short` | LP-backed funding owed by shorts |
-| `receiver_index_long` | Funding credit earned by longs |
-| `receiver_index_short` | Funding credit earned by shorts |
+| `long_pays_index` | Funding per unit of size owed by longs and earned by shorts |
+| `short_pays_index` | Funding per unit of size owed by shorts and earned by longs |
 
-All six are cumulative fee per unit of position size at `INDEX_PRECISION`.
-They only increase. A change in payer direction advances a different set of
-indices; it never decreases or rewinds an earlier one.
+Both are cumulative fee per unit of position size at `INDEX_PRECISION`. They
+only increase. A change of paying side advances the other index; it never
+decreases or rewinds either one.
 
-The market also stores the state required to advance them:
+The market also stores:
 
 ```text
-skew_ema
-long_payer_remainders
-short_payer_remainders
 pending_receiver_funding
 last_funding_checkpoint
 current_payer_side
 current_payer_rate
 ```
 
-Each payer-side remainder group contains independent
-`receiver_payer_remainder`, `lp_payer_remainder`,
-`receiver_liability_remainder`, and `receiver_distribution_remainder` fields.
-Long-payer and short-payer carries are never reused by one another.
-
-The displayed payer side and rate describe the state after the latest
-checkpoint. Accrued obligations come from cumulative indices, never from these
-display fields.
+The displayed payer side and rate describe the open interest as it stands
+after the latest operation that changed it, and are the rate at which funding
+accrues until the next one. Accrued obligations come from the cumulative
+indices, never from these display fields.
 
 ### 4.4 Position index snapshots
 
-Each position stores four index snapshots — the value of each cumulative index
+Each position stores three index snapshots — the value of each cumulative index
 that applies to it, taken at its last accounting boundary:
 
 ```text
-borrow_index_snapshot           = borrow_index
-receiver_payer_index_snapshot   = receiver_backed_payer_index   # for its direction
-lp_payer_index_snapshot         = lp_backed_payer_index         # for its direction
-receiver_index_snapshot         = receiver_index                # for its direction
+borrow_index_snapshot   = borrow_index
+funding_paid_snapshot   = the index its own side pays on
+funding_earned_snapshot = the index the other side pays on
 ```
+
+For a long these are `long_pays_index` and `short_pays_index`; for a short,
+the reverse.
 
 A pending amount is the index delta since the snapshot, applied to the
 position's fee base and rounded **once**, in the direction §2.11 gives it:
 
 ```text
-pending_receiver_funding_owed = ceil(
+pending_funding_owed = ceil(
     position_size
-    * (current_receiver_backed_payer_index - receiver_payer_index_snapshot)
-    / INDEX_PRECISION
-)
-
-pending_lp_funding_owed = ceil(
-    position_size
-    * (current_lp_backed_payer_index - lp_payer_index_snapshot)
+    * (current_own_side_pays_index - funding_paid_snapshot)
     / INDEX_PRECISION
 )
 
 pending_funding_received = floor(
     position_size
-    * (current_receiver_index - receiver_index_snapshot)
+    * (current_other_side_pays_index - funding_earned_snapshot)
     / INDEX_PRECISION
 )
 
-actual_borrow = ceil(
+pending_borrow = ceil(
     position_risk_units
     * (current_borrow_index - borrow_index_snapshot)
     / INDEX_PRECISION
 )
-
-pending_borrow = max(actual_borrow, stored_minimum_borrow_fee)
 ```
 
-The index deltas are checked before any rounding, floor, or cap is applied. A
+The index deltas are checked before any rounding or cap is applied. A
 negative delta means an index decreased or a snapshot was corrupted and is
 always an invariant violation.
 
 The snapshot is an index, not a rounded monetary value, and that is
-load-bearing. An earlier revision stored `floor(size * index)` at the boundary
-and computed a credit as `floor(size * index_now) - floor(size * index_then)`.
-A difference of two floors can exceed the exact share by a whole unit per
-window, so the sum of receiver credits could outrun the guaranteed liability
-that backs them, and §9.4's sufficiency check — a `require` — could revert a
-receiver's close or liquidation. Rounding once from the delta makes every
-credit at most its exact share and every obligation at least its exact charge.
+load-bearing. Storing `floor(size * index)` at the boundary and computing a
+credit as `floor(size * index_now) - floor(size * index_then)` would let a
+difference of two floors exceed the exact share by a whole unit per window, so
+the sum of receiver credits could outrun the guaranteed liability that backs
+them, and §9.4's sufficiency check — a `require` — could revert a receiver's
+close or liquidation. Rounding once from the delta makes every credit at most
+its exact share and every obligation at least its exact charge.
 
 ### 4.5 Accrual remainders
 
-Repeated integer division must not discard sub-unit accrual. Every cumulative
-division uses the same carried-division pattern:
+The global borrow index carries the remainder of its rate-to-index division:
 
 ```text
 total     = new_numerator + previous_remainder
@@ -2155,162 +1716,17 @@ quotient  = floor(total / divisor)
 remainder = total % divisor
 ```
 
-The quotient advances the relevant index or claim, and the remainder is stored
-for the next checkpoint. This makes many short checkpoints converge to the
-same result as one long checkpoint.
+The quotient advances the index and the remainder is stored for the next
+checkpoint, so many short checkpoints produce the same borrow index as one
+long checkpoint.
 
-Borrow needs one remainder for the global rate-to-index division. Funding needs
-separate remainders because its divisions represent different ownership
-boundaries. The following four remainders exist independently for each payer
-direction:
-
-- receiver-backed payer weight into its payer index;
-- LP-backed payer weight into its payer index;
-- aggregate receiver-backed payer accrual into the guaranteed receiver claim;
-  and
-- aggregate payer backing into the receiver-side credit index.
-
-Remainders from different divisions or payer directions are never combined.
-Each has its own unit and divisor and can only be reused by the exact
-calculation and directional stream that produced it.
-
-#### 4.5.1 A carried remainder is only valid for a constant divisor
-
-A carried remainder encodes an undistributed fraction of one divisor. Reusing
-it under a different divisor changes the value it represents.
-
-Three of the four funding remainders divide by a constant — both payer-index
-divisions by `INDEX_PRECISION * BPS * SECONDS_PER_DAY`, the
-guaranteed-liability division by `INDEX_PRECISION` — so their carries may
-persist for the lifetime of the payer stream.
-
-The receiver-distribution division is the exception: it divides by
-`receiver.size_open_interest`, which changes whenever a position on the
-receiving side is opened, increased, decreased, or removed. A remainder
-produced modulo a large receiver size is a small fraction of a large base;
-carried into a division by a smaller receiver size it becomes a much larger
-fraction of a smaller base, and receivers can be credited more than the
-receiver-backed accrual that justifies it.
-
-The rule is therefore:
-
-```text
-when a market side's size_open_interest changes, reset the
-receiver_distribution_remainder of the opposite side's payer stream to zero
-```
-
-The reset runs after the checkpoint and before the exposure mutation, so every
-carry lives inside a window of constant receiver size and no accrual is lost
-by the reset itself (§4.9).
-
-The discarded fraction is less than one whole cash unit of receiver credit and
-is never re-credited, so the reset can only under-distribute. Its
-guaranteed-liability counterpart stays in `market.pending_receiver_funding`
-and is released to LPs by the empty-book rule in §4.13. With a constant
-divisor the cumulative identity is exact, which is what §9.4's guarantee
-rests on.
-
-### 4.6 Funding EMA and exact window integration
-
-Between market checkpoints, long and short exposure are constant. The funding
-EMA still moves continuously toward the live skew, so funding cannot be
-calculated as the end-of-window rate multiplied by elapsed time.
-
-For live skew `S`, starting EMA `E0`, half-life `H`, and instant weight `w`:
-
-```text
-d(t) = 2^(-t / H)
-E(t) = S + (E0 - S) * d(t)
-
-A = S
-B = (1 - w) * (E0 - S)
-I(t) = A + B * d(t)
-```
-
-A window is integrated one **segment** at a time. An unsplit window is a single
-segment spanning the whole of it; a window containing a sign change is two. A
-segment runs from `t1` to `t2` with decay factors `d1 = d(t1)` and `d2 = d(t2)`,
-and the general forms are:
-
-```text
-J1 = H / ln(2)       * (d1 - d2)
-J2 = H / (2 * ln(2)) * (d1^2 - d2^2)
-
-quadratic_integral = A^2 * (t2 - t1) + 2*A*B*J1 + B^2*J2
-
-funding_weight = max_funding_rate_bps_day * quadratic_integral
-
-linear_integral = A * (t2 - t1) + B * J1
-```
-
-For an unsplit window, `t1 = 0`, `d1 = 1`, and these reduce to the familiar
-`(1 - d)` and `(1 - d^2)`. Note that `d1` and `d2` are always measured from the
-**window** origin, never from the segment's own start, so the second segment of
-a split window carries the decay already accumulated before its crossing.
-
-`J1` and `J2` are durations, but they are carried at `INDEX_PRECISION` rather
-than as whole seconds, and §6.2.1 performs the single compensating division at
-the end. Flooring them to whole seconds instead would be the dominant error in
-the whole calculation: a typical `J1` is on the order of `1e4` seconds, so one
-discarded second is `1e-5` relative — seven orders of magnitude outside
-`DECAY_TOLERANCE`, and far larger than anything the 48-iteration primitives
-contribute.
-
-Two properties of these forms are worth stating because they are directly
-testable. The quadratic integral is an integral of a square and is therefore
-never negative, so a negative result can only be truncation residue and is
-clamped at zero rather than reverting — this is not the forbidden kind of
-clamp in §2.11, which concerns a pending amount derived from a monotonic
-index. And segment integrals are additive: splitting a window at any interior
-point and summing the two quadratic integrals reproduces the one-segment result
-for the same window. §11.12 works an example where the two agree exactly.
-
-The scale of each quantity here is load-bearing and is fixed as follows.
-`A` and `B` are skew fractions at `INDEX_PRECISION`. `d`, being a decay factor
-in `[0, 1]`, is also at `INDEX_PRECISION`. `J1` and `J2` are in seconds. The
-products `A^2`, `A*B` and `B^2` therefore carry `INDEX_PRECISION^2`, and so:
-
-```text
-quadratic_integral   is INDEX_PRECISION^2 * seconds
-funding_weight       is INDEX_PRECISION^2 * bps * seconds
-```
-
-`funding_weight` is **not** `INDEX_PRECISION`-scaled. Converting it to an
-index delta — cumulative fee per unit of size at `INDEX_PRECISION` — divides
-by `INDEX_PRECISION * BPS * SECONDS_PER_DAY`: one `INDEX_PRECISION` to undo
-the squared skew, `BPS` to turn basis points into a fraction, and
-`SECONDS_PER_DAY` to turn a daily rate into a per-second one. §6.2 performs
-exactly that division.
-
-`LN2` is the `INDEX_PRECISION`-scaled natural logarithm of two, a stored
-constant:
-
-```text
-LN2 = 69,314,718,055,994          # ln(2) * INDEX_PRECISION, truncated
-```
-
-`linear_integral` is useful for locating and validating a zero crossing, but
-its sign does not select one payer for an interval containing both signs.
-
-For an interval on which `I(t)` keeps one sign, that sign selects the payer and
-the non-negative quadratic integral determines the amount. Because `I(t)` is
-monotonic while live skew is constant, it has at most one zero crossing in a
-checkpoint interval. A crossing exists exactly when `I` disagrees in sign at
-the two ends of that interval, `A + B` and `A + B * d`; §2.1.2 states the test,
-gives the closed form for `t_star`, and says what happens when rounding places
-it on a window boundary. Integrate the two subintervals independently and carry each result
-to the corresponding payer stream. The crossing uses the same declared decay quantization as the EMA
-calculation; it is not rounded to an arbitrary whole-second boundary before
-integration.
-
-The decay function is evaluated deterministically in fixed point by
-`exp2_neg`, and the crossing is located analytically by `log2`; both
-primitives, their bounded iteration counts, and `DECAY_TOLERANCE` are
-specified in §2.1.2. Splitting an unchanged interval into multiple checkpoints
-must reproduce the one-window result within that tolerance, multiplied by the
-number of checkpoints. When the instant weight is 100%, the EMA contributes
-nothing and the result is exactly checkpoint-frequency independent apart from
-carried integer division.
+Funding carries no remainder. Each funding checkpoint floors its index delta
+once, discarding less than one index unit — `10^-14` of the size it applies
+to — and rounds the receivers' aggregate liability up by less than one cash
+unit (§6.2). Both errors are bounded per checkpoint, are not controllable to
+anyone's profit, and fall on the same side every time: the paying side is
+charged slightly less, and the liability set aside for receivers is never
+smaller than the credits drawn against it (§9.4).
 
 ### 4.7 Global checkpoint
 
@@ -2331,30 +1747,18 @@ wall-clock time while positions remained open.
 ### 4.8 Market checkpoint
 
 A market checkpoint advances one market's funding state to a given timestamp.
-`accrue_market_funding` in §6.2 is the operation, and it does four things in
-order.
+`accrue_market_funding` in §6.2 is the operation.
 
-First it integrates the window. The blended skew `I(t)` moves continuously as
-the EMA decays, so the interval is integrated in closed form rather than
-sampled (§4.6), and it is split at a sign change so each subinterval accrues
-to the side that was actually paying during it. This yields one or two
-segments, each with a payer side and a non-negative funding weight.
+It reads the paying side and rate from the open interest that stood over the
+whole interval, converts `rate * elapsed` into an index delta, and adds that
+delta to the paying side's index. It then recognizes what the earning side is
+owed for the interval — the delta applied to that side's aggregate size — as
+an explicit liability. Recognizing that liability changes non-LP claims and
+therefore cash LP equity, which is why the global borrow rate is refreshed
+after the enclosing action rather than inside the checkpoint.
 
-Second it divides each segment's weight between receivers and LPs, in
-proportion to how much opposing base exposure exists. A side with no
-offsetting exposure sends its whole flow to LPs; a side fully offset sends all
-of it to receivers.
-
-Third it advances the indices. The two payer-side indices take their weights
-through carried divisions, and both the guaranteed receiver liability and the
-receiver credit index derive from the same scaled backing so neither can
-exceed the other's justification. Recognizing that liability changes non-LP
-claims and therefore cash LP equity, which is why the global borrow rate is
-refreshed after the enclosing action rather than inside the checkpoint.
-
-Fourth it advances the EMA, the display fields, and the timestamp. These
-advance even when no funding accrued — when no payer side has exposure — so
-historical skew keeps decaying correctly.
+The timestamp advances even when no funding accrued — when the book is
+balanced or empty.
 
 ### 4.9 Checkpoint and mutation order
 
@@ -2367,17 +1771,17 @@ Every state-changing action follows one time boundary:
 4. Calculate the affected position's old pending obligations.
 5. Apply the action's settlement waterfall, exposure changes, and claim changes.
 6. Update position, market-side, market, and global aggregates together.
-7. Reset the receiver-distribution remainder of the opposite payer stream for
-   every market side whose size changed (§4.5.1).
-8. Refresh market display and risk state from the resulting book.
-9. Refresh the global borrow rate from resulting risk units and LP cash equity.
-10. Store the completed state atomically.
+7. Refresh the market's funding rate, display, and risk state from the
+   resulting book.
+8. Refresh the global borrow rate from resulting risk units and LP cash equity.
+9. Store the completed state atomically.
 ```
 
 The order prevents two forms of retroactive accounting. New exposure never
 earns or owes funding from before it existed, and a utilization change never
-reprices borrow time that elapsed before the mutation. Step 7 keeps every
-carried division inside a window of constant divisor.
+reprices borrow time that elapsed before the mutation. Because step 3 always
+precedes step 6, the open interest a funding checkpoint reads is the open
+interest that stood for the whole interval it accrues.
 
 An action touching one market checkpoints only that market. An LP action that
 calculates marked vault NAV checkpoints the global index and every active
@@ -2387,34 +1791,25 @@ remain governance-bounded so this operation has a predictable maximum cost.
 
 Changing a parameter also respects the boundary. Accrual affected by that
 parameter is checkpointed under the old value first; the new value applies only
-afterward. A global funding-memory update checkpoints every active market. A
-per-market funding update checkpoints that market. A borrow-curve update
-checkpoints the global borrow index before refreshing its rate.
+afterward. A global configuration update checkpoints the global borrow index
+and every active market. A per-market configuration update checkpoints that
+market. A borrow-curve update checkpoints the global borrow index before
+refreshing its rate.
 
 ### 4.10 Opening a borrow window
 
-A position begins a borrow window only after its exposure has been accepted
-and the resulting global borrow rate has been derived. The new position stores:
+A position begins a borrow window when its exposure is accepted. The new
+position stores:
 
 ```text
 borrow_index_snapshot = current_borrow_index
-
-stored_minimum_borrow_fee = ceil(
-    resulting_risk_units
-    * current_borrow_rate
-    * min_borrow_fee_seconds
-    / (INDEX_PRECISION * BPS * SECONDS_PER_DAY)
-)
 ```
 
-`current_borrow_rate` in this formula is the scaled rate after the exposure and
-claim mutations. The baseline prevents the new exposure from paying historical
-index growth. The monetary minimum fixes the minimum obligation for this one
-window without storing a rate history on the position.
+The baseline prevents the new exposure from paying historical index growth.
 
-The position's three funding index snapshots are taken from the current
-indices in the same step. A position opened into an existing market therefore
-begins only at the post-checkpoint boundary.
+The position's two funding index snapshots are taken from the current indices
+in the same step. A position opened into an existing market therefore begins
+only at the post-checkpoint boundary.
 
 ### 4.11 Settling and resetting a borrow window
 
@@ -2426,12 +1821,7 @@ function settle_and_reset_borrow_window(position, size_after):
     delta = borrow_index - position.borrow_index_snapshot
     require delta >= 0
 
-    raw_actual = ceil(position.risk_units * delta / INDEX_PRECISION)
-
-    borrow_due = max(
-        raw_actual,
-        position.stored_minimum_borrow_fee
-    )
+    borrow_due = ceil(position.risk_units * delta / INDEX_PRECISION)
 
     collect borrow_due from old stored collateral
     apply the size and risk-unit mutation
@@ -2439,25 +1829,17 @@ function settle_and_reset_borrow_window(position, size_after):
 
     if size_after > 0:
         position.borrow_index_snapshot = borrow_index
-
-        position.stored_minimum_borrow_fee = quote_minimum(
-            risk_units_after,
-            refreshed_borrow_rate,
-            min_borrow_fee_seconds
-        )
 ```
 
-Funding accrued on the old size is settled at the same boundary. After the
-mutation, all three funding index snapshots are retaken from the current
-funding indices.
+Funding accrued on the old size is settled at the same boundary, and both
+funding index snapshots are retaken from the current funding indices.
 
-No old minimum is apportioned to the removed or added size. No old actual
-borrow is carried forward. The surviving position starts at zero actual
-borrow with one new monetary minimum for its full resulting exposure.
+No old borrow is carried forward. The surviving position starts at zero
+pending borrow for its full resulting exposure.
 
 A collateral-only addition changes no index snapshot and starts no new borrow
 window. A full close, liquidation, or full ADL settles the existing window and
-then removes the position, so no new minimum or snapshot is created.
+then removes the position, so no new snapshot is created.
 
 ### 4.12 Reading pending fees without mutation
 
@@ -2471,8 +1853,7 @@ in-memory copy:
 3. Subtract the position's index snapshots from the advanced indices.
 4. Validate every index delta is non-negative.
 5. Round each delta against the position's size or risk units (§4.4).
-6. Apply the stored monetary minimum to raw borrow.
-7. Return the pending amounts without saving any state or remainder.
+6. Return the pending amounts without saving any state or remainder.
 ```
 
 The preview and the state-changing checkpoint must use identical arithmetic.
@@ -2486,29 +1867,29 @@ Virtual advancement avoids both errors.
 
 ### 4.13 Empty-book initialization and reset
 
-An empty market has no meaningful funding history. When the first position
-opens:
+An empty market accrues no funding. When the first position opens:
 
 ```text
 1. Checkpoint the empty market to the action timestamp.
 2. Add the first exposure.
-3. Set skew_ema to the new live skew.
+3. Take the position's funding index snapshots from current indices.
 4. Refresh the displayed payer side and rate.
-5. Take the position's funding index snapshots from current indices.
 ```
 
-Seeding the EMA from zero would describe a balanced history that never existed
-and would give a one-sided launch a temporary funding discount.
+The lone side is the paying side at the maximum rate from that moment, with
+nobody to earn it; all of it is LP revenue until an opposing position opens.
 
 When the final position in a market is removed, the market clears:
 
 ```text
-skew_ema = 0
 current_payer_side = none
 current_payer_rate = 0
-all market funding remainders = 0
 release market.pending_receiver_funding from the market and global claim totals
 ```
+
+The amount released is the rounding residue of §4.5: liability that was set
+aside for receivers and that no receiver's rounded-down credit drew. It
+returns to LP residual equity.
 
 The cumulative funding indices and checkpoint timestamp remain monotonic and
 are not reset. A future position records the then-current indices as its
@@ -2527,19 +1908,19 @@ The index system must always satisfy these properties:
 1. Global and market checkpoint timestamps never decrease.
 2. Calling a checkpoint twice at the same timestamp is a no-op the second
    time.
-3. Borrow and all six funding indices are monotonic.
-4. Index deltas are non-negative before any rounding, minimum, or cap is
-   applied.
+3. Borrow and both funding indices are monotonic.
+4. Index deltas are non-negative before any rounding or cap is applied.
 5. Past time uses the rate, exposure, skew, and parameters that were active
    during that time.
 6. New size begins at current index snapshots and never inherits historical
    accrual.
 7. Payer obligations round up at the position boundary; receiver credits
    round down; each is rounded once, from its index delta.
-8. Guaranteed aggregate receiver credit never exceeds its receiver-backed
-   payer accrual.
-9. Every repeated division carries its own remainder until its defined reset.
-10. Checkpoint frequency cannot materially change economic accrual.
+8. Aggregate receiver credit never exceeds the liability recognized for it.
+9. The borrow index carries its division remainder; a funding checkpoint
+   floors its index delta once.
+10. Checkpoint frequency cannot change economic accrual by more than that
+    rounding.
 11. A read-only preview and a mutating checkpoint use identical mathematics.
 12. An unexpected failure reverts the index, remainder, claim, and timestamp
     changes together.
@@ -2567,8 +1948,6 @@ Global configuration applies to the complete vault.
 | `max_price_age_seconds` | Seconds | Oldest price observation any action accepts (§8.6) |
 | `max_order_lifetime_seconds` | Seconds | Upper bound on a limit entry's `expires_at`; initial value `604,800` |
 | `max_market_order_lifetime_seconds` | Seconds | Upper bound on a market entry's `expires_at`; initial value `300` |
-| `min_borrow_fee_seconds` | Seconds | Duration used to quote each monetary minimum-borrow obligation; initial value `900` |
-| `funding_half_life_seconds` | Seconds | Shared half-life of every market's funding EMA; initial value `43,200` and never zero |
 | `risk_capacity_limit_bps` | Bps | Maximum share of cash LP equity assignable to risk units; initial value `8,500` |
 | `base_borrow_rate_bps_day` | Bps/day | Borrow rate when utilization is zero; initial value `25` |
 | `max_variable_borrow_bps_day` | Bps/day | Maximum utilization-dependent addition; initial value `250` |
@@ -2600,7 +1979,7 @@ Fixed keeper rewards are also global and independently configurable. They are
 listed separately below because they form one coherent configuration group.
 
 What global configuration deliberately does not contain is equally important.
-There is no minimum borrow index delta, user-selected execution budget, keeper
+There is no minimum borrow charge, user-selected execution budget, keeper
 revenue share, keeper reserve, percentage liquidation reward, percentage ADL
 reward, maximum ADL reward, and no insolvency-touch reward.
 
@@ -2662,10 +2041,8 @@ Each market stores its own trading, funding, fee, risk, and execution policy:
 | Field | Unit | Meaning and initial value |
 |---|---:|---|
 | `open_fee_bps` | Bps | Opening fee on added size; `0` |
-| `close_size_fee_bps` | Bps | Closing size component; `5` |
-| `close_pnl_fee_bps` | Bps | Closing PnL component; `1,000` |
-| `max_funding_rate_bps_day` | Bps/day | Quadratic funding rate at full blended skew; `80` |
-| `instant_weight_bps` | Bps | Live-skew weight in the funding blend; `3,000` |
+| `close_pnl_fee_bps` | Bps | Closing fee as a share of payable price profit; `1,000` |
+| `max_funding_rate_bps_day` | Bps/day | Quadratic funding rate at full skew; `80` |
 | `market_risk_factor_bps` | Bps | Share of position size converted into risk units; `1,000` |
 | `initial_margin_bps` | Bps | Margin required after opening or adding risk; `500` |
 | `maintenance_margin_bps` | Bps | Ordinary liquidation and surviving-position floor; `250` |
@@ -2720,21 +2097,14 @@ The market-level funding record stores:
 
 | Field | Unit | Meaning |
 |---|---:|---|
-| `receiver_backed_payer_index_long` | Index | Guaranteed-receiver funding owed per unit of long size |
-| `receiver_backed_payer_index_short` | Index | Guaranteed-receiver funding owed per unit of short size |
-| `lp_backed_payer_index_long` | Index | LP-backed funding owed per unit of long size |
-| `lp_backed_payer_index_short` | Index | LP-backed funding owed per unit of short size |
-| `receiver_index_long` | Index | Funding credit per unit of long size |
-| `receiver_index_short` | Index | Funding credit per unit of short size |
-| `skew_ema` | Signed index fraction | Historical skew after the last funding checkpoint |
+| `long_pays_index` | Index | Funding owed per unit of long size and earned per unit of short size |
+| `short_pays_index` | Index | Funding owed per unit of short size and earned per unit of long size |
 | `last_funding_checkpoint` | Timestamp | Time through which market funding has accrued |
-| `long_payer_remainders` | Remainder group | Four independent carries for receiver-payer, LP-payer, liability, and receiver-distribution divisions while longs pay |
-| `short_payer_remainders` | Remainder group | The corresponding four independent carries while shorts pay |
 | `pending_receiver_funding` | Cash | Guaranteed receiver funding attributable to this market and included in the global total |
-| `current_payer_side` | Enum | Display value: `None`, `Long`, or `Short` after the latest checkpoint |
-| `current_payer_rate` | Index-scaled bps/day | Display rate after the latest checkpoint |
+| `current_payer_side` | Enum | `None`, `Long`, or `Short` for the open interest as it stands |
+| `current_payer_rate` | Index-scaled bps/day | Rate at which funding accrues until open interest next changes |
 
-The six cumulative funding indices and checkpoint timestamp never decrease.
+The two cumulative funding indices and checkpoint timestamp never decrease.
 Display fields do not create obligations and are never used instead of index
 deltas. Market configuration is stored with or keyed by this accounting state
 but remains logically distinct from it.
@@ -2754,10 +2124,8 @@ One open position stores:
 | `stored_collateral` | Cash | Trader-owned cash label currently attached to the position |
 | `risk_units` | Risk units | Canonical capacity usage derived from complete current size and the market risk factor |
 | `borrow_index_snapshot` | Index | Global borrow index at the start of the active window |
-| `stored_minimum_borrow_fee` | Cash | Fixed monetary minimum for the active borrow window |
-| `receiver_payer_index_snapshot` | Index | Receiver-backed payer index for the direction at the last funding boundary |
-| `lp_payer_index_snapshot` | Index | LP-backed payer index for the direction at the last funding boundary |
-| `receiver_index_snapshot` | Index | Receiver-credit index for the direction at the last funding boundary |
+| `funding_paid_snapshot` | Index | The index its own side pays on, at the last funding boundary |
+| `funding_earned_snapshot` | Index | The index the other side pays on, at the last funding boundary |
 | `opened_at` | Timestamp | Time the first exposure was successfully created |
 | `pending_mutation_action_id` | Optional identifier | The one pending voluntary decrease or close for this position |
 | `take_profit` | Optional trigger | Attached take-profit instruction |
@@ -2866,7 +2234,8 @@ new caller input.
 to its one ordinary pending mutation. It prevents conflicting decreases or
 closes from being committed against the same pre-action state.
 Liquidation and ADL remain able to invalidate this reference as forced safety
-actions.
+actions, and the owner can clear it by cancelling a mutation no keeper settled
+within the grace period (§8.4).
 
 An action ID is consumed permanently when its record is removed. A later call
 with that ID fails as nonexistent and cannot replay its transfer or keeper
@@ -2933,6 +2302,7 @@ LpRequest {
     owner
     kind              # Deposit or Withdrawal
     escrowed_amount   # Collateral for a deposit, LP shares for a withdrawal
+    reward            # Resolve reward fixed at creation; a withdrawal prepays it in collateral
     requested_at
     execute_after
     status            # Pending, Settled, or Failed
@@ -2951,7 +2321,7 @@ pointer exactly once. A deposit's collateral remains outside vault physical
 cash until successful settlement. A withdrawal's escrowed shares remain in
 total share supply until they are burned on success. A failed deposit returns its
 collateral escrow less the resolve reward; a failed withdrawal returns its
-escrowed shares in full and pays no reward (§7.17).
+escrowed shares in full and pays the reward it prepaid at creation (§7.17).
 
 There is no persistent pending-withdrawal cash claim and no partial LP fill. A
 request settles fully or refunds fully, so LP request escrow is not included in
@@ -2962,8 +2332,10 @@ balance, with the request contract, so it never appears in `physical_cash` and
 needs no claim label to offset it. Held inside the vault it would be
 indistinguishable from LP residual equity, and a pending deposit would raise
 cash LP equity, lower utilization, and enlarge risk capacity before its owner
-had bought a single share. Withdrawal escrow is the mirror case: shares, not
-cash, remaining in total supply until burned on success.
+had bought a single share. Withdrawal escrow is the mirror case: shares
+remaining in total supply until burned on success, together with a prepaid
+resolve reward in collateral that is likewise held by the request contract and
+never enters `physical_cash`.
 
 ### 5.10 Keeper reward configuration
 
@@ -2980,7 +2352,7 @@ The global keeper-reward group contains:
 | `keeper_expiry_reward` | Action escrow |
 | `keeper_liquidation_reward` | Position value, then LP residual, capped at what exists |
 | `keeper_adl_reward` | Position payable profit or collateral |
-| `keeper_lp_resolve_reward` | LP request escrow or released assets |
+| `keeper_lp_resolve_reward` | Deposit escrow, or the collateral a withdrawal prepays at creation |
 
 Each field is a fixed cash amount with an initial value of `2,500,000`, or
 `$0.25`. The fields are independent even though their initial values match.
@@ -2997,8 +2369,8 @@ Entry-order creation must also guarantee that its actual escrow can pay the
 applicable open, limit, or expiry reward.
 
 The payments capped at what their source holds are listed in §3.5: the failure
-reward on a position action, `keeper_lp_resolve_reward`,
-`keeper_liquidation_reward`, and the reward of a terminal exit (close, TP, SL,
+reward on a position action, `keeper_liquidation_reward`, and the reward of a
+terminal exit (close, TP, SL,
 ADL). A surviving decrease pays its reward in full through
 `pay_keeper_from_position`, which its preflight has already guaranteed.
 
@@ -3048,8 +2420,8 @@ global.restricted_market_side_count
 An exposure mutation updates the position, its side, its market, and the global
 record in one atomic transition. The active-market registry contains a market
 while its state can affect synchronized accounting. A market can leave the
-registry only after its open interest, claims, remainders requiring settlement,
-and restricted states are cleared.
+registry only after its open interest, claims, and restricted states are
+cleared.
 
 Risk-state latches are authoritative stored state. Current positive-PnL factors
 are derived from a synchronized price snapshot, but a restricted side remains
@@ -3075,9 +2447,10 @@ else:
 
 `pending_receiver_funding_total` is not the sum of current position credits.
 It is the sum of `market.pending_receiver_funding` across active markets. Each
-market amount is accrued from receiver-backed payer indices, reduced when
-credits are moved into that market's receiver positions, and released when
-that market becomes empty and no receiver in it can remain.
+market amount is accrued at every funding checkpoint from the earning side's
+aggregate size, reduced when credits are moved into that market's receiver
+positions, and released when that market becomes empty and no receiver in it
+can remain.
 
 `protocol_claimable_total` increases only from actually collected protocol
 revenue and decreases only with a protocol claim. It has no per-fee receivable
@@ -3096,15 +2469,15 @@ The following values must be recalculated from authoritative state:
 | Physical cash | Vault collateral-token balance |
 | Non-LP claims | Six global claim totals |
 | Cash LP equity and shortfall | Physical cash and non-LP claims |
-| Marked vault NAV | Cash LP equity, market-side aggregates, and synchronized prices |
-| LP share price | Marked NAV and actual share-token supply |
+| Marked vault NAV and deposit NAV | Cash LP equity, market-side aggregates, and synchronized prices |
+| LP share price | Deposit NAV (minting) or marked NAV (redeeming), and actual share-token supply |
 | Required risk backing and free LP capital | Total risk units, cash LP equity, and capacity limit |
 | Utilization | Total risk units and cash LP equity |
 | Next borrow rate | Utilization and global curve parameters |
 | Position entry price | Position size and base exposure |
 | Raw and payable PnL | Position exposure, price, and the side's stored payout factor |
 | Pending funding | Position size, market indices, and funding index snapshots |
-| Pending borrow | Position risk units, global index, borrow index snapshot, and stored minimum |
+| Pending borrow | Position risk units, global index, and borrow index snapshot |
 | Effective collateral | Stored collateral, payable PnL, and pending fees |
 | Liquidation eligibility | Effective collateral, size, margin config, and fixed reward |
 | Opening and closing fees | Action values and market fee configuration |
@@ -3129,9 +2502,9 @@ Cleanup is part of every terminal transition:
   terminal result is emitted before completion.
 - Removing a collateral-bearing action sets its individual escrow to zero and
   reduces `action_escrow_total` by exactly the distributed amount.
-- When a market becomes empty, its EMA, payer display, risk state, and funding
-  remainders reset as specified by the empty-book rule. Its cumulative indices
-  and checkpoint timestamp remain monotonic.
+- When a market becomes empty, its payer display and risk state reset as
+  specified by the empty-book rule. Its cumulative indices and checkpoint
+  timestamp remain monotonic.
 - When a market has no open positions, its unassigned guaranteed-receiver
   residue is released to LP equity and deducted from the global aggregate.
 - A claimed protocol or unclaimed-payout balance is reduced before
@@ -3157,7 +2530,6 @@ The following conventions apply:
 ```text
 mul_div_floor(a, b, d) = floor(a * b / d)
 mul_div_ceil(a, b, d)  = ceil(a * b / d)
-carried_div(n, d, r)   = (floor((n + r) / d), (n + r) % d)
 ```
 
 All additions, subtractions, multiplications, and conversions are checked.
@@ -3215,253 +2587,93 @@ mutation.
 ### 6.2 Accrue market funding
 
 ```text
-function accrue_market_funding(ledger, market, now, global_config):
+function funding_payer(market):
+    long_size  = market.long.size_open_interest
+    short_size = market.short.size_open_interest
+    total = long_size + short_size
+
+    if total == 0:
+        return (None, 0)
+
+    diff = long_size - short_size
+    skew = mul_div_floor(abs(diff), INDEX_PRECISION, total)
+
+    rate = mul_div_floor(
+        mul_div_floor(
+            market.config.max_funding_rate_bps_day * INDEX_PRECISION,
+            skew,
+            INDEX_PRECISION
+        ),
+        skew,
+        INDEX_PRECISION
+    )
+
+    if rate == 0:
+        return (None, 0)
+    return (Long if diff > 0 else Short, rate)
+
+
+function accrue_market_funding(ledger, market, now):
     require now >= market.last_funding_checkpoint
 
     if now == market.last_funding_checkpoint:
         return
 
     elapsed = now - market.last_funding_checkpoint
+    market.last_funding_checkpoint = now
 
-    window = integrate_funding_window_by_sign(
-        market.long.base_exposure,
-        market.short.base_exposure,
-        market.skew_ema,
-        market.config.instant_weight_bps,
-        global_config.funding_half_life_seconds,
-        market.config.max_funding_rate_bps_day,
-        elapsed
-    )
-```
+    (payer_side, rate) = funding_payer(market)
 
-Process each segment of `window.segments` in the order returned, which is
-chronological (§6.2.1). Select its payer and
-receiver aggregates from the segment sign and select the remainder group keyed
-by that payer direction. If its funding weight or payer size is zero, skip its
-index and liability changes. In all cases, advance the EMA and timestamp for
-the complete window.
+    index_delta = mul_div_floor(rate, elapsed, BPS * SECONDS_PER_DAY)
+    if index_delta == 0:
+        return
 
-For each processed segment:
-
-```text
-if receiver.size_open_interest == 0 or receiver.base_exposure == 0:
-    receiver_weight = 0
-else if receiver.base_exposure >= payer.base_exposure:
-    receiver_weight = segment.funding_weight
-else:
-    receiver_weight = mul_div_floor(
-        segment.funding_weight,
-        receiver.base_exposure,
-        payer.base_exposure
+    receiver_side = opposite(payer_side)
+    receiver_owed = mul_div_ceil(
+        market.side(receiver_side).size_open_interest,
+        index_delta,
+        INDEX_PRECISION
     )
 
-lp_weight = segment.funding_weight - receiver_weight
+    ledger.pending_receiver_funding_total += receiver_owed
+    market.pending_receiver_funding       += receiver_owed
 
-(receiver_payer_delta, payer_stream.receiver_payer_remainder) = carried_div(
-    receiver_weight,
-    INDEX_PRECISION * BPS * SECONDS_PER_DAY,
-    payer_stream.receiver_payer_remainder
-)
-
-(lp_payer_delta, payer_stream.lp_payer_remainder) = carried_div(
-    lp_weight,
-    INDEX_PRECISION * BPS * SECONDS_PER_DAY,
-    payer_stream.lp_payer_remainder
-)
-
-payer.receiver_backed_payer_index += receiver_payer_delta
-payer.lp_backed_payer_index += lp_payer_delta
-```
-
-Create the guaranteed aggregate receiver liability and receiver credit index
-from the same exact backing:
-
-```text
-receiver_backing_scaled =
-    payer.size_open_interest * receiver_payer_delta
-
-(liability_delta, payer_stream.receiver_liability_remainder) = carried_div(
-    receiver_backing_scaled,
-    INDEX_PRECISION,
-    payer_stream.receiver_liability_remainder
-)
-
-ledger.pending_receiver_funding_total += liability_delta
-market.pending_receiver_funding += liability_delta
-
-if receiver.size_open_interest > 0:
-    (receiver_index_delta, payer_stream.receiver_distribution_remainder) = carried_div(
-        receiver_backing_scaled,
-        receiver.size_open_interest,
-        payer_stream.receiver_distribution_remainder
-    )
-
-    receiver.receiver_index += receiver_index_delta
-```
-
-Finish the checkpoint in every branch:
-
-```text
-market.skew_ema = window.ema_after
-market.current_payer_side = window.payer_side_at_window_end
-market.current_payer_rate = window.displayed_rate_at_window_end
-market.last_funding_checkpoint = now
-```
-
-The liability credit changes cash LP equity but not physical cash. The enclosing
-action refreshes global borrow only after all such claim changes are complete.
-
-#### 6.2.1 Integrate a funding window by sign
-
-`accrue_market_funding` delegates the whole of the window mathematics to this
-function. It is pure: it reads no storage, writes none, and its result is a
-function of its arguments alone.
-
-```text
-function integrate_funding_window_by_sign(
-    long_base,
-    short_base,
-    skew_ema,
-    instant_weight_bps,
-    half_life_seconds,
-    max_funding_rate_bps_day,
-    elapsed
-):
-    require elapsed > 0
-    require half_life_seconds > 0
-
-    # --- live skew, constant for the whole window (§3.4.1) ---
-    total_base = long_base + short_base
-    if total_base == 0:
-        S = 0
+    if payer_side == Long:
+        market.long_pays_index  += index_delta
     else:
-        S = mul_div_trunc(long_base - short_base, INDEX_PRECISION, total_base)
-
-    # --- blend coefficients (§4.6) ---
-    w = mul_div_floor(instant_weight_bps, INDEX_PRECISION, BPS)
-    A = S
-    B = mul_div_trunc(INDEX_PRECISION - w, skew_ema - S, INDEX_PRECISION)
-
-    # --- decay at the window end ---
-    d_end = exp2_neg(
-        mul_div_floor(elapsed, INDEX_PRECISION, half_life_seconds)
-    )
-
-    ema_after = S + mul_div_trunc(skew_ema - S, d_end, INDEX_PRECISION)
-
-    # --- endpoint values of the blended skew ---
-    I_start = A + B
-    I_end   = A + mul_div_trunc(B, d_end, INDEX_PRECISION)
-
-    # --- span times are INDEX_PRECISION-scaled seconds ---
-    T = elapsed * INDEX_PRECISION
-    whole(sign) = [(0, INDEX_PRECISION, T, d_end, sign)]
-
-    # --- split the window at a sign change, if there is one (§2.1.2) ---
-    if I_start != 0 and I_end != 0 and sign(I_start) != sign(I_end):
-        d_star = mul_div_floor(abs(A), INDEX_PRECISION, abs(B))
-        t_star = half_life_seconds
-               * log2(mul_div_floor(INDEX_PRECISION, INDEX_PRECISION, d_star))
-
-        if d_star >= INDEX_PRECISION or t_star <= 0:
-            spans = whole(I_end)
-        else if d_star <= d_end or t_star >= T:
-            spans = whole(I_start)
-        else:
-            spans = [
-                (0,      INDEX_PRECISION, t_star, d_star, I_start),
-                (t_star, d_star,          T,      d_end,  I_end)
-            ]
-    else:
-        spans = whole(I_start if I_start != 0 else I_end)
-
-    # --- integrate each span (§4.6) ---
-    segments = []
-    for (t1, d1, t2, d2, I_sign_source) in spans:
-        if t2 <= t1:
-            continue
-
-        j1 = mul_div_floor(
-            half_life_seconds * (d1 - d2), INDEX_PRECISION, LN2
-        )
-        j2 = mul_div_floor(
-            half_life_seconds * (
-                  mul_div_floor(d1, d1, INDEX_PRECISION)
-                - mul_div_floor(d2, d2, INDEX_PRECISION)
-            ),
-            INDEX_PRECISION,
-            2 * LN2
-        )
-
-        # INDEX_PRECISION^3 * seconds; every product formed in 256-bit.
-        # (t2 - t1) is already INDEX_PRECISION-scaled seconds.
-        quadratic_scaled =
-              A * A * (t2 - t1)
-            + 2 * A * B * j1
-            + B * B * j2
-
-        # one compensating division returns the declared
-        # INDEX_PRECISION^2 * seconds of §4.6
-        quadratic_integral = max(0, quadratic_scaled / INDEX_PRECISION)
-
-        if I_sign_source > 0:
-            payer = Long
-        else if I_sign_source < 0:
-            payer = Short
-        else:
-            continue                  # no funding accrues on a zero segment
-
-        segments.append(Segment {
-            payer_side:     payer,
-            funding_weight: max_funding_rate_bps_day * quadratic_integral
-        })
-
-    return FundingWindow {
-        segments,
-        ema_after,
-        payer_side_at_window_end:
-            Long if I_end > 0 else Short if I_end < 0 else None,
-        displayed_rate_at_window_end:
-            mul_div_floor(
-                max_funding_rate_bps_day * abs(I_end),
-                abs(I_end),
-                INDEX_PRECISION
-            )
-    }
+        market.short_pays_index += index_delta
 ```
 
-Four things about this function are load-bearing.
+`rate` is in bps per day at `INDEX_PRECISION`, so dividing `rate * elapsed` by
+`BPS * SECONDS_PER_DAY` gives cumulative funding per unit of size at
+`INDEX_PRECISION`.
 
-The segments come back in **chronological order**, which is what §6.2 means by
-processing them in that order. Order does not change the arithmetic, but it
-does change which carried remainder each division sees, and a window whose
-crossing is replayed out of order will not reproduce the same indices.
+Open interest changes only inside an operation that has already run this
+function for the same timestamp (§4.9). The sizes read here are therefore the
+sizes that stood for the whole of `elapsed`, and no integration over the
+interval is needed.
 
-`d1` and `d2` are decay factors measured from the window origin, so the second
-segment starts at `d_star` rather than at `INDEX_PRECISION`. Restarting the
-decay at each segment would integrate the second one as though the EMA were
-fresh and would roughly double the funding attributed to it.
+`receiver_owed` is the whole of what the earning side accrued in the interval.
+It is rounded up, while each receiver's own credit is rounded down from the
+same index (§6.4), so the liability is never smaller than the credits that
+will be drawn from it. The paying side owes `index_delta` on its own, larger
+size; the difference between that and `receiver_owed` is never recorded as a
+claim and reaches LP residual equity as it is collected.
 
-**The function never reverts on its inputs.** A crossing that rounding places
-on or past a window boundary integrates the window unsplit under the sign that
-boundary implies (§2.1.2). An earlier revision guarded the split with
-`require d_end < d_star < INDEX_PRECISION` and `require 0 < t_star < elapsed`,
-and divided by the signed `B`. Those failed on an upward crossing and on a
-checkpoint landing within a second of one; since the inputs are stored state
-and a failed checkpoint never advances, the market's every settlement,
-liquidation, and LP resolution then failed with it, forever. A liveness-critical
-accumulator may degrade a rounding edge case; it may not turn one into a
-revert.
+After any change to a market's open interest, the display fields are set from
+the resulting book:
 
-The clamp on `quadratic_integral` is bounded truncation residue on a quantity
-that is mathematically non-negative, which is why it is a clamp and not a
-revert. It is not the negative-pending-amount case that §2.11 and §9.5 forbid
-hiding: nothing here is derived by subtracting a stored baseline from a
-monotonic index.
+```text
+function refresh_funding_display(ledger, market):
+    (market.current_payer_side, market.current_payer_rate) = funding_payer(market)
 
-`displayed_rate_at_window_end` is a display field only (§5.4). It is the
-quadratic rate at the window's final blended skew, and no obligation is ever
-read from it.
+    if market.long.size_open_interest == 0
+       and market.short.size_open_interest == 0:
+        release_market_receiver_residue(ledger, market)     # §6.17
+```
+
+`current_payer_rate` is a display field only (§5.4). It equals the rate the
+next checkpoint will use, and no obligation is ever read from it.
 
 ### 6.3 Calculate pending borrow
 
@@ -3470,51 +2682,34 @@ function calculate_pending_borrow(position, ledger):
     delta = ledger.borrow_index - position.borrow_index_snapshot
     require delta >= 0
 
-    raw_actual = mul_div_ceil(
+    return mul_div_ceil(
         position.risk_units,
         delta,
         INDEX_PRECISION
     )
-
-    return PendingBorrow {
-        actual: raw_actual,
-        minimum: position.stored_minimum_borrow_fee,
-        due: max(raw_actual, position.stored_minimum_borrow_fee)
-    }
 ```
-
-The negative check runs before the minimum is applied. A minimum can increase a
-valid obligation but can never conceal a broken baseline.
 
 ### 6.4 Calculate pending funding
 
 ```text
 function calculate_pending_funding(position, market):
-    indices = funding_indices_for_direction(
-        market,
-        position.direction
-    )
+    if position.direction == Long:
+        (pays, earns) = (market.long_pays_index, market.short_pays_index)
+    else:
+        (pays, earns) = (market.short_pays_index, market.long_pays_index)
 
-    receiver_payer_delta =
-        indices.receiver_backed_payer - position.receiver_payer_index_snapshot
-    lp_payer_delta =
-        indices.lp_backed_payer - position.lp_payer_index_snapshot
-    receiver_delta =
-        indices.receiver - position.receiver_index_snapshot
+    paid_delta   = pays  - position.funding_paid_snapshot
+    earned_delta = earns - position.funding_earned_snapshot
 
-    require receiver_payer_delta >= 0
-    require lp_payer_delta >= 0
-    require receiver_delta >= 0
+    require paid_delta >= 0
+    require earned_delta >= 0
 
     return PendingFunding {
-        owed_to_receivers: mul_div_ceil(
-            position.size, receiver_payer_delta, INDEX_PRECISION
-        ),
-        owed_to_lps: mul_div_ceil(
-            position.size, lp_payer_delta, INDEX_PRECISION
+        owed: mul_div_ceil(
+            position.size, paid_delta, INDEX_PRECISION
         ),
         received: mul_div_floor(
-            position.size, receiver_delta, INDEX_PRECISION
+            position.size, earned_delta, INDEX_PRECISION
         )
     }
 ```
@@ -3756,9 +2951,8 @@ function calculate_effective_collateral(
           position.stored_collateral
         + payable_pnl
         + pending_funding.received
-        - pending_funding.owed_to_receivers
-        - pending_funding.owed_to_lps
-        - pending_borrow.due
+        - pending_funding.owed
+        - pending_borrow
 ```
 
 For a proposed action, subtract its fixed keeper reward and any other charge
@@ -3781,44 +2975,34 @@ function settle_borrow_window_for_survivor(
     global_config
 ):
     pending = calculate_pending_borrow(position, ledger)
-    require position.stored_collateral >= pending.due
+    require position.stored_collateral >= pending
 
     remove_position_collateral(
         position,
         side,
         ledger,
-        pending.due
+        pending
     )
 
     distribute_borrow_revenue(
         ledger,
-        pending.due,
+        pending,
         global_config
     )
 
-    return pending.due
+    return pending
 ```
 
-After the size and risk-unit mutation and after the global rate is refreshed,
-start the replacement window:
+After the size and risk-unit mutation, start the replacement window:
 
 ```text
-function initialize_borrow_window(position, ledger, global_config):
+function start_borrow_window(position, ledger):
     position.borrow_index_snapshot = ledger.borrow_index
-
-    position.stored_minimum_borrow_fee = mul_div_ceil(
-        position.risk_units * ledger.current_borrow_rate,
-        global_config.min_borrow_fee_seconds,
-        INDEX_PRECISION * BPS * SECONDS_PER_DAY
-    )
 ```
 
-The multiplication is evaluated through a full-precision checked operation;
-the grouped expression does not authorize an overflowing intermediate.
-
-Terminal settlement calculates the same `pending.due` but can collect less if
+Terminal settlement calculates the same pending borrow but can collect less if
 the complete position value is exhausted. Only the collected amount becomes
-borrow revenue, and no new window is initialized.
+borrow revenue, and no new window is started.
 
 ### 6.8 Calculate the opening fee
 
@@ -3850,7 +3034,6 @@ passes. A collateral addition never calls this function.
 
 ```text
 function calculate_closing_fee(
-    size_removed,
     payable_price_pnl,
     pending_funding,
     borrow_due,
@@ -3859,35 +3042,21 @@ function calculate_closing_fee(
 ):
     if payable_price_pnl <= 0:
         return ClosingFee {
-            size_component: 0,
-            pnl_component: 0,
             nominal: 0,
             collectible: 0
         }
 
-    size_component = mul_div_ceil(
-        size_removed,
-        market_config.close_size_fee_bps,
-        BPS
-    )
-
-    pnl_component = mul_div_ceil(
+    nominal = mul_div_ceil(
         payable_price_pnl,
         market_config.close_pnl_fee_bps,
         BPS
-    )
-
-    nominal = min(
-        payable_price_pnl,
-        max(size_component, pnl_component)
     )
 
     profit_after_senior_items = max(
         0,
           payable_price_pnl
         + pending_funding.received
-        - pending_funding.owed_to_receivers
-        - pending_funding.owed_to_lps
+        - pending_funding.owed
         - borrow_due
         - keeper_reward
     )
@@ -3895,8 +3064,6 @@ function calculate_closing_fee(
     collectible = min(nominal, profit_after_senior_items)
 
     return ClosingFee {
-        size_component,
-        pnl_component,
         nominal,
         collectible
     }
@@ -3932,49 +3099,39 @@ function capitalize_for_surviving_mutation(
     )
 
     require position.stored_collateral
-        >= pending_funding.owed_to_receivers
-         + pending_funding.owed_to_lps
-         + pending_borrow.due
+        >= pending_funding.owed
+         + pending_borrow
 
     remove_position_collateral(
         position,
         side,
         ledger,
-        pending_funding.owed_to_receivers
+        pending_funding.owed
     )
 
     remove_position_collateral(
         position,
         side,
         ledger,
-        pending_funding.owed_to_lps
-    )
-
-    remove_position_collateral(
-        position,
-        side,
-        ledger,
-        pending_borrow.due
+        pending_borrow
     )
 
     distribute_borrow_revenue(
         ledger,
-        pending_borrow.due,
+        pending_borrow,
         global_config
     )
 
     return CapitalizedSeniorItems {
         funding_received: pending_funding.received,
-        receiver_funding_paid: pending_funding.owed_to_receivers,
-        lp_funding_paid: pending_funding.owed_to_lps,
-        borrow_paid: pending_borrow.due
+        funding_paid: pending_funding.owed,
+        borrow_paid: pending_borrow
     }
 ```
 
-Receiver-backed collection restores residual cash that provisionally backed
-the guaranteed claim. LP-backed collection belongs entirely to LP residual
-cash. Neither creates a new explicit claim. Borrow alone invokes its revenue
-split.
+Funding collection creates no new explicit claim: it restores the residual
+cash that was set aside for receivers when the funding accrued, and the rest
+of it belongs to LP residual cash. Borrow alone invokes its revenue split.
 
 After capitalization, the action applies its size mutation and any realized
 PnL, pays its selected keeper reward, and collects a closing fee when the
@@ -4013,11 +3170,11 @@ function settle_terminal_position(inputs):
         )
         # pnl_result.unpaid_profit is reported, never carried
 
-    receiver_collected = collect_up_to_position_value(
+    funding_collected = collect_up_to_position_value(
         position,
         side,
         ledger,
-        inputs.pending_funding.owed_to_receivers
+        inputs.pending_funding.owed
     )
 
     if inputs.payable_pnl < 0:
@@ -4028,18 +3185,11 @@ function settle_terminal_position(inputs):
             abs(inputs.payable_pnl)
         )
 
-    lp_funding_collected = collect_up_to_position_value(
-        position,
-        side,
-        ledger,
-        inputs.pending_funding.owed_to_lps
-    )
-
     borrow_collected = collect_up_to_position_value(
         position,
         side,
         ledger,
-        inputs.pending_borrow.due
+        inputs.pending_borrow
     )
     distribute_borrow_revenue(
         ledger,
@@ -4054,10 +3204,9 @@ function settle_terminal_position(inputs):
 
     if inputs.close_reason permits closing fee:
         closing_fee = calculate_closing_fee(
-            inputs.size,
             max(inputs.payable_pnl, 0),
             inputs.pending_funding,
-            inputs.pending_borrow.due,
+            inputs.pending_borrow,
             inputs.keeper_reward,
             inputs.market_config
         )
@@ -4304,27 +3453,9 @@ function add_exposure(position, side, ledger, size_added, base_added, risk_added
     side.risk_units += risk_added
 
     ledger.total_risk_units += risk_added
-
-    reset_receiver_distribution_remainder(market, side.direction)
 ```
 
 Opening also increments `open_position_count`. A full removal decrements it.
-
-Any change to a side's `size_open_interest` invalidates the carried divisor of
-the opposite payer stream's receiver-distribution division:
-
-```text
-function reset_receiver_distribution_remainder(market, changed_direction):
-    if changed_direction == Long:
-        market.short_payer_remainders.receiver_distribution_remainder = 0
-    else:
-        market.long_payer_remainders.receiver_distribution_remainder = 0
-```
-
-The long-payer stream distributes to short receivers and the short-payer
-stream distributes to long receivers, so a change on one side clears the carry
-of the stream that divides by that side's size. §4.5.1 states why this is
-required and why discarding the carry is safe.
 
 For a partial decrease:
 
@@ -4371,13 +3502,12 @@ side.base_exposure -= removal.base_removed
 side.risk_units -= removal.risk_removed
 
 ledger.total_risk_units -= removal.risk_removed
-
-reset_receiver_distribution_remainder(market, side.direction)
 ```
 
 A full close removes the exact remaining size, base exposure, and risk units;
 it never performs proportional rounding. After every mutation, enforce global
-capacity and the market side's size and base caps where the action adds risk.
+capacity and the market side's size and base caps where the action adds risk,
+and refresh the funding display from the resulting open interest (§6.2).
 
 ### 6.14 Refresh utilization and the borrow rate
 
@@ -4613,15 +3743,9 @@ Dust is assigned by explicit rules rather than accumulated in an ownerless
 bucket:
 
 ```text
-function reset_empty_market_funding(market, ledger):
+function release_market_receiver_residue(market, ledger):
     require market.long.size_open_interest == 0
     require market.short.size_open_interest == 0
-
-    market.skew_ema = 0
-    market.current_payer_side = None
-    market.current_payer_rate = 0
-    market.long_payer_remainders = zeroed remainder group
-    market.short_payer_remainders = zeroed remainder group
 
     residue = market.pending_receiver_funding
     require ledger.pending_receiver_funding_total >= residue
@@ -4661,8 +3785,23 @@ vault and registering a market — are specified last, in §7.18, because every
 value they establish is defined by the sections in between.
 
 `require keeper authorization` means the caller authenticates the address that
-will receive the reward. It does not require membership in a privileged keeper
-allowlist; execution remains permissionless.
+will receive the reward. `require keeper role` additionally requires that
+address to hold `KEEPER` (§12.3). The role is required to settle a market or
+limit entry and to execute take-profit, stop-loss, and ADL. A decrease or
+close requires it only during its grace period:
+
+```text
+KEEPER_GRACE_SECONDS = 300
+
+grace_elapsed(action) = now >= action.execute_after + KEEPER_GRACE_SECONDS
+
+settle a decrease or close:
+    require keeper authorization
+    require grace_elapsed(action) or caller holds KEEPER
+```
+
+Liquidation, expired-entry cleanup, index checkpoints, and LP request
+resolution require keeper authorization only.
 
 Price-sensitive trader actions use these common predicates:
 
@@ -4752,18 +3891,18 @@ into liquidation, which may be less than the configured reward and may be
 zero; the action is consumed either way.
 
 Refusing to terminate when the full reward is unpayable would leave an
-eligible action pending indefinitely while `pending_mutation_action_id` blocks
-every further decrease or close on that position — and position
-mutations have neither a cancel operation nor an expiry, so the only exits
-would be `add_collateral` or liquidation. It would also break first-attempt
-finality: an action that survives an eligible attempt is a free retry.
+eligible action pending while `pending_mutation_action_id` blocks every
+further decrease or close on that position until its owner could cancel it
+(§8.4). It would also break first-attempt finality: an action that survives an
+eligible attempt is a free retry.
 
 The variable cap is not exploitable. Suppressing the reward requires holding a
 position at minimum collateral or at its liquidation threshold, one tick from
 liquidation, which cannot be maintained as a strategy; the saving is at most
 one fixed reward per action. Keepers may skip an action whose payable reward
-is too small, and the owner can always settle it themselves to clear the slot.
-No keeper reward is escrowed at position-action creation.
+is too small; once the grace period has passed the owner can settle it
+themselves or cancel it to clear the slot (§8.4). No keeper reward is escrowed
+at position-action creation.
 
 ### 7.1 Create a market-open order
 
@@ -4795,6 +3934,12 @@ function create_market_open_order(owner, request):
         >= ceil(request.size * market.config.initial_margin_bps / BPS)
 
     commit_price = read_stamped_price(request.market_id)
+
+    base_added = base exposure of request.size at commit_price   # §2.6
+    require base_added > 0 and resulting risk units > 0
+    require side.size_open_interest + request.size <= side size cap
+        and side.base_exposure + base_added <= side base cap
+        # else revert ExposureCapExceeded
 
     transfer_cash_from(
         owner,
@@ -4832,6 +3977,14 @@ Creation performs structural and collateral checks but does not reserve vault
 capacity, choose an execution price, collect an opening fee, pay a keeper, or
 create a position.
 
+The side caps are checked here against the open interest that stands at
+creation, and again at settlement against the open interest that stands then
+(§8.8). The creation check reserves nothing; it refuses an order that could
+not fit, before its collateral is escrowed and before a failed settlement
+would charge it a keeper reward. Orders pending on the same side are not
+counted, so several can be accepted against the same remaining room and only
+those that still fit at settlement succeed.
+
 The market order is binding after creation. Its owner cannot cancel it before
 execution or expiry.
 
@@ -4839,7 +3992,7 @@ execution or expiry.
 
 ```text
 function settle_market_open(action_id, keeper):
-    require keeper authorization
+    require keeper role
     action = load pending MarketOpen action
     if now >= action.expires_at:
         return Expired without state change or reward
@@ -4878,8 +4031,7 @@ expected checks:
                         action.acceptable_price)
     side_accepts_new_exposure(target side)          # §6.16.1
     collateral_after_charges >= min_collateral
-    collateral_after_charges
-        >= initial_margin(action.size) + projected_minimum_borrow
+    collateral_after_charges >= initial_margin(action.size)
     resulting global risk is within capacity
     resulting market side is within size and base caps
     resulting position is healthy after every charge
@@ -4893,34 +4045,6 @@ a committed size that moves no base exposure or no risk units at the fill
 price fails as `SizeTooSmall`. Creation rejects dust against the commitment
 price, but a fill that moved far enough can still round an admitted size to
 zero, and a revert there would keep the commitment alive as a free retry.
-
-`projected_minimum_borrow` is the monetary minimum that
-`initialize_borrow_window` will quote for this position. The borrow window is
-opened after the health checks, so without this term a position could be
-admitted exactly at initial margin and be below it the moment its window is
-quoted — pending borrow includes the active minimum-borrow floor (§2.9), and
-that floor exists from the first second of the window.
-
-The value is deterministic at preflight because every input is already known
-from the projected post-settlement state:
-
-```text
-projected_risk_units  = exposure.risk_added
-projected_equity      = cash LP equity after this action's claim changes
-projected_rate        = borrow rate at (total_risk_units + projected_risk_units,
-                                        projected_equity)
-
-projected_minimum_borrow = mul_div_ceil(
-    projected_risk_units * projected_rate,
-    min_borrow_fee_seconds,
-    INDEX_PRECISION * BPS * SECONDS_PER_DAY
-)
-```
-
-At the initial parameters the term is small — at most about `2.9` bps of size
-against an initial margin of `500` bps — but it is not zero, and including it
-is what makes "resulting position is healthy after every charge" literally
-true.
 
 On success:
 
@@ -4959,7 +4083,7 @@ position.pending_mutation_action_id = None
 snapshot funding indices from current market indices
 refresh market display and risk state
 refresh_borrow_rate(ledger, physical_cash, global_config)
-initialize_borrow_window(position, ledger, global_config)
+start_borrow_window(position, ledger)
 
 if take-profit or stop-loss was requested:
     attach each trigger using:
@@ -4989,7 +4113,7 @@ commit price:
 
 ```text
 function create_limit_open_order(owner, request):
-    validate and escrow exactly as market-open creation, except
+    validate, check side caps, and escrow exactly as market-open creation, except
     require request.expires_at <= now + max_order_lifetime_seconds
     require request.trigger_price > 0
 
@@ -5023,7 +4147,7 @@ reward is collected at creation.
 
 ```text
 function settle_limit_open(action_id, keeper):
-    require keeper authorization
+    require keeper role
     action = load pending LimitOpen action
     if now >= action.expires_at:
         return Expired without state change or reward
@@ -5142,7 +4266,7 @@ LP equity and the borrow rate ordinarily remain unchanged. The checkpoints
 still preserve one consistent timestamp for health reporting.
 
 This action charges no opening fee or keeper reward. It does not settle funding
-or borrow, retake any index snapshot, change the stored minimum borrow fee, or
+or borrow, retake any index snapshot, or
 restart the minimum-position-lifetime clock. A liquidatable owner may use this
 path to rescue the position before a liquidation transaction succeeds.
 
@@ -5179,6 +4303,7 @@ Successful settlement:
 function settle_decrease(action_id, keeper):
     require keeper authorization
     load matching action and position
+    require grace_elapsed(action) or keeper holds KEEPER    # §7.0
     if now < action.execute_after:
         return NotReady without state change or reward
     if now < position.opened_at + min_position_lifetime:
@@ -5217,9 +4342,9 @@ function settle_decrease(action_id, keeper):
     payable_pnl = calculate payable PnL for the removed exposure
 
     preflight full capitalization, keeper reward, closing fee,
-        remaining health including projected_minimum_borrow, minimum
-        collateral, a non-zero surviving base and risk, and that cash LP
-        equity covers the payable profit to be credited
+        remaining health, minimum collateral, a non-zero surviving base and
+        risk, and that cash LP equity covers the payable profit to be
+        credited
 
     if an expected preflight check fails:
         return fail_position_action(
@@ -5258,10 +4383,9 @@ reward = keeper_decrease_reward
 pay_keeper_from_position(position, side, ledger, keeper, reward)
 
 closing = calculate_closing_fee(
-    removal.size_removed,
     max(payable_pnl, 0),
     pending_funding,
-    pending_borrow.due,
+    pending_borrow,
     reward,
     market.config
 )
@@ -5277,13 +4401,12 @@ distribute_open_close_revenue(
 apply removal to position, side, and global risk aggregates
 
 require surviving position collateral >= min_collateral
-require surviving effective collateral - projected_minimum_borrow
-    > liquidation_threshold
+require surviving effective collateral > liquidation_threshold
 
 snapshot funding indices for resulting size
 refresh market display and risk state
 refresh_borrow_rate(ledger, physical_cash, global_config)
-initialize_borrow_window(position, ledger, global_config)
+start_borrow_window(position, ledger)
 
 clear reverse reference
 remove pending action
@@ -5300,15 +4423,6 @@ projection. A survivor with zero base exposure and zero risk units would pay no
 borrow, could never be liquidated or deleveraged, and would keep its market
 from ever emptying — blocking deregistration and any risk-factor change for
 the price of one unit of size.
-
-`projected_minimum_borrow` is the survivor's counterpart of §7.2's term. The
-surviving position opens a new borrow window whose monetary minimum is part of
-pending borrow from its first second (§2.9), so without it a decrease could
-leave a position that is liquidatable the moment its window opens. The rate is
-quoted at an upper bound of the one the window will get — post-decrease risk
-units against `cash_lp_equity - payable_profit`, the lowest equity the
-settlement can leave, since collected funding, borrow, and fees all raise it —
-so the preflight never admits a survivor the settlement would find unhealthy.
 
 Three guards keep this path and the terminal path from diverging.
 `uncollectible_loss == 0` enforces §6.5: a surviving position may never carry
@@ -5339,12 +4453,34 @@ function create_close(position_id, owner, acceptable_price):
     set position.pending_mutation_action_id
 ```
 
+A pending decrease or close that no keeper settled can be withdrawn by its
+owner once the grace period has passed:
+
+```text
+function cancel_mutation(position_id):
+    position = load position
+    require owner authorization
+    action = load the action named by position.pending_mutation_action_id
+        # reverts ActionNotFound when there is none
+    require grace_elapsed(action)                # else revert TooEarly
+
+    position.pending_mutation_action_id = None
+    remove pending action
+    emit action-cancelled result with a zero refund
+```
+
+A decrease or close holds no escrow and reserves nothing, so cancellation
+moves no cash and pays no reward. It frees the position's one mutation slot;
+the owner may then commit a new decrease or close, which takes a new
+commitment cursor and a new delay.
+
 Settlement:
 
 ```text
 function settle_close(action_id, keeper):
     require keeper authorization
     load matching action and position
+    require grace_elapsed(action) or keeper holds KEEPER    # §7.0
     if now < action.execute_after:
         return NotReady without state change or reward
     if now < position.opened_at + min_position_lifetime:
@@ -5374,10 +4510,9 @@ function settle_close(action_id, keeper):
 
     reward = keeper_close_reward
     closing = calculate_closing_fee(
-        position.size,
         max(payable_pnl, 0),
         pending_funding,
-        pending_borrow.due,
+        pending_borrow,
         reward,
         market.config
     )
@@ -5426,7 +4561,7 @@ Execution:
 
 ```text
 function execute_take_profit(position_id, keeper):
-    require keeper authorization
+    require keeper role
     load position and take-profit instruction
     if now < instruction.execute_after:
         return NotReady without state change or reward
@@ -5476,7 +4611,7 @@ stop_loss_crossed =
 
 ```text
 function execute_stop_loss(position_id, keeper):
-    require keeper authorization
+    require keeper role
     require delay, fresh observation, and trigger, each with the same
         non-terminal outcome as take-profit
     if the minimum position lifetime has not elapsed:
@@ -5501,8 +4636,8 @@ closing fee. It pays only `keeper_sl_reward`.
 
 ### 7.13 Liquidate a position
 
-Liquidation is permissionless to an authorized keeper and needs no prior trader
-commitment or execution delay:
+Liquidation is open to any account, needs no keeper role, and needs no prior
+trader commitment or execution delay:
 
 ```text
 function liquidate(position_id, keeper):
@@ -5558,7 +4693,7 @@ ADL is also a forced action with no trader commitment or execution delay:
 
 ```text
 function execute_adl(position_id, keeper):
-    require keeper authorization
+    require keeper role
     load position, market, ledger, and physical cash
 
     now = authoritative timestamp
@@ -5605,7 +4740,7 @@ reward.
 
 Candidate selection is deliberately unranked. Any position on the restricted
 side with positive raw PnL is eligible, and the protocol does not require the
-keeper to pick the largest winner, the most leveraged one, or any particular
+keeper — an account holding the `KEEPER` role — to pick the largest winner, the most leveraged one, or any particular
 order. Ranking would mean either sorting positions on chain, whose cost grows
 with the number of traders and which §4.1 rules out for exactly that reason,
 or an eligibility rule elaborate enough to need its own accounting. Neither is
@@ -5660,8 +4795,40 @@ function request_lp_deposit(owner, assets):
     return request_id
 ```
 
-Create a withdrawal request identically, but escrow LP shares instead of
-collateral. Escrowed shares remain in total supply until successful settlement.
+Create a withdrawal request:
+
+```text
+function request_lp_withdrawal(owner, shares):
+    require owner authorization
+    require shares > 0
+    require LP requests are currently allowed      # not paused (§12.2)
+
+    reward = keeper_lp_resolve_reward               # fixed now
+
+    transfer shares from owner into LP request escrow
+    transfer reward, in collateral, from owner into LP request escrow
+
+    request_id = consume next LP request ID
+    store pending Withdrawal request {
+        owner,
+        escrowed_amount: shares,
+        reward,
+        requested_at: now,
+        execute_after: now + lp_request_delay_seconds
+    }
+
+    return request_id
+```
+
+Escrowed shares remain in total supply until successful settlement. Both
+kinds of request record the resolve reward in force at creation, so a later
+configuration change cannot reprice a queued request.
+
+A withdrawal prepays its reward in collateral because its escrow is shares.
+Every request therefore pays whoever resolves it, whatever its size and
+whatever its outcome: a request for a single share costs its owner one full
+reward, so the queue cannot be filled with requests that are free to make and
+unpaid to clear.
 
 Only the FIFO head can resolve:
 
@@ -5682,11 +4849,10 @@ function resolve_next_lp_request(executor):
         free capital, utilization, and risk states
 ```
 
-Resolution is permissionless and pays `keeper_lp_resolve_reward` on every
-terminal outcome, exactly like every other settlement in this protocol. A
-deposit pays it from its asset escrow before conversion; a withdrawal pays it
-from the assets it releases. The reward is what makes prompt resolution
-somebody's job.
+Resolution is open to any account and pays the request's recorded reward on
+every terminal outcome. A deposit pays it from its asset escrow before
+conversion; a withdrawal pays it from the collateral it prepaid at creation.
+The reward is what makes prompt resolution somebody's job.
 
 No LP depends on a third party to get their request resolved. `executor` is
 any authenticated account, including the request's own owner. Because only the
@@ -5702,12 +4868,14 @@ an inflated share price and leaves the mark-to-market loss with the LPs who
 stay — but it is the same problem as a trader choosing the observation that
 fills a market order, and it has the same answer everywhere in this
 specification: a mandatory delay fixes the earliest possible moment, and a
-fixed reward makes a competing party settle at the first opportunity, so the
-party with an interest in waiting does not control the timing.
+fixed reward that any account may take makes someone other than the owner
+settle at the first opportunity, so the party with an interest in waiting does
+not control the timing. LP resolution needs no role, so here that someone can
+be anyone.
 
-The residual exposure is the one stated in §1.7 and §12.8.1: the guarantee
-rests on a competing executor existing, not on a rule naming one round. With a
-delay measured in hours or a day, the window in which to compete is wide.
+The residual exposure is that the guarantee rests on such a resolver existing,
+not on a rule naming one round. With a delay measured in hours or a day, the
+window in which to act is wide.
 
 Successful deposit settlement uses the pre-deposit state:
 
@@ -5718,7 +4886,7 @@ resolve_reward = min(
 )
 deposit_assets = request.escrowed_amount - resolve_reward
 
-conversion_assets = marked_vault_nav + 1
+conversion_assets = deposit_nav + 1               # §2.3
 conversion_shares = share_supply + SHARE_SCALE
 
 shares_to_mint = mul_div_floor(
@@ -5741,6 +4909,11 @@ The reward is deducted before conversion, so the depositor mints shares for
 the assets that actually reach the vault and no share is minted against value
 paid to the executor.
 
+The conversion uses `deposit_nav`, which counts the collectible loss of every
+losing side, rather than `marked_vault_nav`, which counts none of it. A
+deposit made while traders are losing therefore does not buy a share of a
+loss that existing LPs are about to collect (§2.3).
+
 `deposit_eligible` is the rule `min_deposit_nav_factor_bps` exists for, and it
 is a guard on the conversion arithmetic rather than a judgement about market
 conditions:
@@ -5756,7 +4929,8 @@ else:
             >= cash_lp_equity * min_deposit_nav_factor_bps
 ```
 
-Minting divides by `marked_vault_nav + 1`. As NAV falls toward zero with
+The gate reads `marked_vault_nav`, not `deposit_nav`. Minting divides by a
+quantity that is at least `marked_vault_nav + 1`. As NAV falls toward zero with
 shares still outstanding, that denominator collapses and a deposit of any size
 mints an unbounded number of shares, diluting every existing holder to
 nothing. The virtual offsets `+1` and `+ SHARE_SCALE` keep the arithmetic
@@ -5798,20 +4972,19 @@ if assets_to_pay > free_lp_capital
    or cash_lp_equity - assets_to_pay < min_equity_clear_of_adl:
     fail_lp_request(request, executor, reason)
 
-resolve_reward = min(keeper_lp_resolve_reward, assets_to_pay)
+transfer request.reward from LP request escrow to the executor
 
 burn complete escrowed shares
-transfer resolve_reward from vault to the executor
-transfer assets_to_pay - resolve_reward from vault to the request router
-deliver_or_hold(owner, assets_to_pay - resolve_reward)     # §12.1
+transfer assets_to_pay from vault to the request router
+deliver_or_hold(owner, assets_to_pay)                      # §12.1
 mark request Settled and advance FIFO pointer
 refresh global borrow rate
 ```
 
-The reward comes out of the assets the withdrawal releases, after every
-capacity and health check has been satisfied on the full amount. A withdrawal
-worth less than the reward pays the executor everything it releases; it is
-never topped up from LP equity.
+The owner receives every asset the withdrawal releases. The reward was
+prepaid, is paid before the vault is called, and never comes from the vault
+or from LP equity. A withdrawal that would burn the entire share supply
+outside a clean terminal vault also fails.
 
 A withdrawal removes LP equity, and LP equity is the denominator of every
 side's PnL factor, so paying one out pushes every side closer to restriction.
@@ -5844,7 +5017,7 @@ function fail_lp_request(request, executor, reason):
         transfer reward from escrow to the executor
         deliver_or_hold(owner, remaining collateral escrow)    # §12.1
     else:
-        reward = 0
+        reward = request.reward        # prepaid at creation, already paid
         return the complete escrowed shares to the owner
 
     mark request Failed
@@ -5852,12 +5025,15 @@ function fail_lp_request(request, executor, reason):
     emit the terminal result(reason, reward)
 ```
 
-A failed *withdrawal* pays no reward. Its escrow is shares, not cash, and a
-failed withdrawal releases no assets, so there is nothing to pay from; taking
-the reward in shares would confiscate part of an LP's stake for an outcome
-they did not cause. The executor is compensated by the deposits and successful
-withdrawals in the same queue, and a queue standing on a failing withdrawal is
-cleared by the owner themselves at the cost of gas alone (§7.17).
+A failed *withdrawal* still pays its prepaid reward and returns every escrowed
+share: no share is taken from an LP's stake for an outcome they did not
+cause, and the executor is paid for clearing the head of the queue either
+way.
+
+If the head cannot resolve at all — for example while a live market has no
+fresh price — the pause authority may skip it once it has been resolvable for
+a day. A skipped request is refunded in full: a deposit's collateral, or a
+withdrawal's shares and its prepaid reward.
 
 Failing rather than reverting is what keeps the queue moving. Only the FIFO
 head is resolvable, so a `require` here would let one unsatisfiable request —
@@ -5928,9 +5104,7 @@ function register_market(authority, market_id, market_config):
         hard_cap_payout_factor  = INDEX_PRECISION
         hard_cap_reference_pnl  = 0
 
-    all six funding indices  = 0
-    skew_ema                 = 0
-    both remainder groups    = zeroed
+    both funding indices     = 0
     pending_receiver_funding = 0
     current_payer_side       = None
     current_payer_rate       = 0
@@ -5941,10 +5115,9 @@ function register_market(authority, market_id, market_config):
 ```
 
 A market's funding indices start at zero and its checkpoint starts at the
-moment of registration, which is why §4.13's empty-book rule seeds `skew_ema`
-from the first position's live skew rather than leaving it at zero: an empty
-book has no skew, and starting a one-sided market from a balanced history
-would hand it a temporary funding discount.
+moment of registration. An empty book accrues no funding; the first position
+makes its side the paying side at the maximum rate from the moment it opens
+(§4.13).
 
 Removing a market is the mirror and is permitted only from a fully quiet
 state:
@@ -5955,14 +5128,18 @@ function deregister_market(authority, market_id):
     require both sides have zero size_open_interest and zero base_exposure
     require market.pending_receiver_funding == 0
     require both sides are Normal
-    require no pending action references this market
 
     remove market_id from active_market_ids
+    clear any pending configuration proposal for market_id    # §12.3
 ```
 
 Its cumulative indices and checkpoint timestamp are retained, not reset, so a
 later re-registration cannot rewind an index that a historical position was
 priced against.
+
+Pending orders need no check. Zero open interest means no position exists, so
+no decrease, close or trigger can be pending; a pending open on a deregistered
+market fails at settlement as `MarketPaused` and its escrow is refunded.
 
 **Implementation note (`10c845d`).** `register_market` and `deregister_market`
 are entered through the MarketGovernor (§12.3): `propose_market_config` for a
@@ -5989,7 +5166,7 @@ Trader actions use these logical states:
 | `WaitingForTrigger` | No; action remains `Pending` | A limit, TP, or SL trigger has not crossed |
 | `Executed` | Terminal result | The requested economic mutation completed |
 | `Failed` | Terminal result | An eligible market-style attempt failed an expected deterministic check |
-| `Cancelled` | Terminal result | The owner cancelled a cancellable pending limit entry |
+| `Cancelled` | Terminal result | The owner cancelled a pending limit entry, or a decrease or close left unsettled past its grace period |
 | `Expired` | Terminal result | A keeper cleaned an entry after its expiry boundary |
 | `Superseded` | Terminal result | Liquidation or ADL removed the referenced position first |
 
@@ -6030,6 +5207,7 @@ Pending
   ├─ eligible successful execution ───────────────────> Executed
   ├─ eligible market-style expected failure ──────────> Failed
   ├─ valid owner cancellation of limit entry ─────────> Cancelled
+  ├─ owner cancellation of a mutation past its grace ─> Cancelled
   ├─ keeper cleanup at or after entry expiry ─────────> Expired
   └─ referenced position removed by forced action ────> Superseded
 ```
@@ -6047,11 +5225,13 @@ Market-style commitments include:
 - voluntary full closes.
 
 They are binding after creation. The owner cannot cancel them merely because
-the market moved unfavourably.
+the market moved unfavourably: for the whole period in which only a keeper
+may settle a decrease or close, its owner cannot withdraw it.
 
-A market-open entry remains pending until execution or expiry. Position
-mutations have no separately funded expiry cleanup and therefore remain pending
-until settlement or forced-position cleanup.
+A market-open entry remains pending until execution or expiry. A position
+mutation has no expiry. It remains pending until settlement, forced-position
+cleanup, or — once `KEEPER_GRACE_SECONDS` have passed since it became
+executable without a keeper settling it — cancellation by its owner (§8.4).
 
 The first eligible ordinary execution attempt that is not displaced by
 liquidation and can safely fund its configured reward is terminal:
@@ -6131,7 +5311,8 @@ pending_mutation_action_id =
 Creation fails if this reference is already occupied. This prevents two
 commitments from assuming the same starting size, collateral, and debt
 baselines. The reference is cleared only by execution, terminal expected
-failure, or forced-position cleanup.
+failure, forced-position cleanup, or owner cancellation after the grace
+period.
 
 A decrease or close carries no cash escrow because its payment source is the
 existing position. Both use the per-market delay and post-commit observation
@@ -6148,6 +5329,26 @@ At the first eligible attempt:
 - an unexpected failure reverts and preserves the action; and
 - liquidation or ADL can supersede the action without paying its ordinary
   action reward.
+
+Who may settle changes once, at a fixed boundary:
+
+```text
+grace_ends = execute_after + KEEPER_GRACE_SECONDS      # 300 seconds
+
+now <  grace_ends:  only an account holding KEEPER may settle
+now >= grace_ends:  any account may settle, and the owner may cancel
+```
+
+Before the boundary the trader cannot choose which observation fills their
+own exit, and cannot withdraw a commitment after seeing the price move. After
+it, a keeper has had `KEEPER_GRACE_SECONDS` of executable time and did not
+act, and leaving a position must not depend on one: the owner may settle the
+action themselves, with every other gate of §7.9 and §7.10 unchanged, or
+cancel it and free the slot. Cancellation moves no cash and pays no reward.
+
+The cost of the fallback is stated plainly: past the boundary the owner holds
+the timing choice that the keeper role otherwise removes. It is reached only
+when no keeper settled an executable action for five minutes.
 
 TP and SL may coexist with the one ordinary mutation because they are attached
 conditional exits. If a TP, SL, liquidation, or ADL removes the position first,
@@ -6236,15 +5437,18 @@ can still reach expiry.
 The upper bound on `expires_at` keeps expiry reachable and bounds an option
 the trader would otherwise hold. Between `execute_after` and `expires_at` an
 entry order is a standing right to be filled at a price inside its bound, and
-nothing obliges anyone to settle it — the trader may act as their own keeper
-and wait. Keeper competition normally closes that window (§1.7), but that is
-an assumption about the world rather than a rule;
+nothing obliges a keeper to settle it at the first qualifying observation.
+Only an account holding `KEEPER` may settle an entry (§7.0), so the trader
+cannot act as their own keeper and wait; a prompt keeper normally closes the
+window (§1.7), but that is an assumption about operations rather than a rule.
 `max_market_order_lifetime_seconds` is the rule for a market entry, and
 `max_order_lifetime_seconds` for a limit entry, capping how long the option
 runs if no keeper appears.
 
-A position mutation needs no equivalent. Its holder already owns the position,
-so waiting to close is not a right the commitment granted them.
+A position mutation has no expiry. Its holder already owns the position, so
+waiting to close is not a right the commitment granted them; the grace-period
+rule of §8.4 is what keeps an unsettled one from holding the position's slot
+indefinitely.
 
 ### 8.6 Fresh-price requirement
 
@@ -6351,6 +5555,12 @@ Pending opens do not reserve risk capacity, market-side size, or
 base exposure. They also do not affect funding skew or open interest before
 successful settlement.
 
+Order creation refuses an entry that would exceed its side's size or base cap
+against the open interest standing at creation (§7.1). That check reverts the
+creation with `ExposureCapExceeded`; it is not a settlement outcome, nothing
+is escrowed, and no reward is paid. It reserves nothing, so the caps are
+checked again at settlement.
+
 Capacity is evaluated from the post-fee, post-reward, post-mutation state:
 
 ```text
@@ -6408,7 +5618,8 @@ keeper reward the position cannot fully fund is not in this list: it
 terminates with a reduced reward (§7.0).
 
 Unexpected conditions revert atomically. These include invalid authorization,
-wrong action kind, nonexistent state, arithmetic overflow, negative pending
+a settlement caller without the keeper role where §7.0 requires it, wrong
+action kind, nonexistent state, arithmetic overflow, negative pending
 index deltas, aggregate mismatches, claim underflow, an invalid oracle proof,
 or failure of a required token transfer. Reversion preserves the action,
 escrow, claims, indices, position, and physical cash exactly as they were before
@@ -6451,7 +5662,7 @@ Exactly one keeper-reward field is selected per call:
 | Settled or failed LP request resolution | `keeper_lp_resolve_reward` |
 
 No reward is paid for creation, a not-ready call, an untriggered conditional
-order, owner cancellation, TP/SL slippage waiting, forced cleanup of a different
+order, owner cancellation of a limit entry or of a mutation, TP/SL slippage waiting, forced cleanup of a different
 pending action, or a reverted transaction.
 
 Cleanup performed inside liquidation or ADL is not a second keeper action. The
@@ -6515,7 +5726,8 @@ The following rules prevent double settlement:
 - Two keepers racing for one action cannot both be paid; only the first
   committed terminal transaction finds the pending record.
 - Limit cancellation, expiry cleanup, and execution all consume the same
-  record, so only one can win.
+  record, so only one can win. The same holds for a mutation's settlement and
+  its owner cancellation.
 - At exact expiry, only cleanup is valid.
 - TP and SL are cleared when either one fully closes the position, so both
   cannot execute.
@@ -6633,35 +5845,37 @@ revenue, and no keeper reserve exists.
 Funding is a risk-balancing transfer, not protocol revenue. It never invokes
 opening-fee, closing-fee, borrow-fee, or keeper distribution.
 
-Each funding window divides payer flow into two non-overlapping parts:
+Over each funding interval one rate applies to both sides, each on its own
+size:
 
 ```text
-total payer flow = receiver-backed flow + LP-backed flow
+payer accrual    = payer_size    * index_delta / INDEX_PRECISION
+receiver accrual = receiver_size * index_delta / INDEX_PRECISION
+LP share         = payer accrual - receiver accrual
 ```
 
-Receiver-backed flow is limited by offsetting receiver exposure. The remaining
-flow is LP-backed. Separate cumulative indices and separate carried remainders
-preserve this ownership split.
+The paying side is the side with more size (§3.4.1), so `payer_size >=
+receiver_size` and the LP share is never negative: what the earning side is
+owed is always covered by what the paying side owes for the same interval.
 
 The corresponding rules are:
 
 - payer obligations round up;
 - receiver credits round down;
-- the receiver claim is recognized when receiver-backed flow accrues, not
-  when a receiver later touches a position;
-- collecting receiver-backed funding from a payer restores the cash that
-  economically backs the already-recognized receiver claim;
-- collecting LP-backed funding leaves the amount in LP residual equity; and
+- the receiver claim is recognized when it accrues, not when a receiver later
+  touches a position, and it is recognized out of LP residual equity;
+- collecting funding from a payer leaves the amount in LP residual equity,
+  where it restores the cash set aside for the receiver claim and, beyond
+  that, is the LP share; and
 - no uncollected payer amount is recorded as protocol revenue.
 
-Rounding residue remains assigned to its defined accumulator until a quotient
-can be produced or the empty-book reset releases the final unassignable residue
-to LPs. No residue can be counted simultaneously as a receiver credit and LP
-revenue.
+No amount can be counted simultaneously as a receiver credit and LP revenue:
+the receiver claim is an explicit non-LP claim from the moment it accrues, and
+LP revenue is only ever the residual.
 
 ### 9.4 Receiver-funding guarantees
 
-Once receiver-backed funding accrues, it is a senior explicit liability:
+Once funding owed to receivers accrues, it is a senior explicit liability:
 
 ```text
 pending_receiver_funding_total >= 0
@@ -6674,30 +5888,29 @@ increase position collateral by the same whole-cash amount. Both claim totals
 must be sufficient before the move, and neither may underflow.
 
 That sufficiency is a property of the arithmetic, not a check that may fail in
-normal operation. It holds because both sides of the split derive from the same
-`receiver_backing_scaled` value, because the receiver-side division carries its
-remainder under a constant divisor within each window (§4.5.1), and because
-each position's credit is rounded down **once, from its own index delta**
-(§4.4). Over any sequence of checkpoints the value distributed through the
-receiver index equals the accrued backing minus the retained remainder, and
-each position's credit is at most its exact share, so:
+normal operation. Every checkpoint recognizes
+`ceil(receiver_size * index_delta / INDEX_PRECISION)` for the side that earns
+in it (§6.2), where `receiver_size` is the sum of the sizes of exactly the
+positions whose earning index advanced by `index_delta`. Each position's
+credit is rounded down **once, from its own index delta** (§4.4), so it is at
+most the sum of its exact shares of those checkpoints. Summing over positions:
 
 ```text
-sum(receiver credits taken) <= sum(receiver_liability_delta recognized)
+sum(receiver credits taken) <= sum(receiver liability recognized)
 ```
 
-If an implementation omits the §4.5.1 reset, this bound is violated by up to
-`receiver_size / INDEX_PRECISION` whole cash units and the sufficiency check in
-`credit_received_funding` reverts, which would prevent a receiver position from
-being settled. Rounding a credit at both ends of its window instead of once
-breaks it the same way, by up to one unit per receiver window. The reset and
-the single rounding are what make the check unreachable rather than merely
-defensive; neither may be replaced by a clamp that hides the deficit.
+Two things make the bound hold and neither may be weakened. The liability
+rounds up while credits round down, and a credit is rounded once from the
+delta: rounding it at both ends of its window instead breaks the bound by up
+to one unit per receiver window. The check in `credit_received_funding` is
+therefore unreachable rather than merely defensive, and may not be replaced by
+a clamp that hides a deficit.
 
-Receiver-backed funding is collected before negative PnL, LP-backed funding,
-borrow, keeper rewards, closing fees, and trader payout. If a forced terminal
-settlement cannot collect it from the payer, LP residual equity absorbs the
-shortfall. The receiver's earned credit is not reduced retroactively.
+Funding owed is collected before negative PnL, borrow, keeper rewards,
+closing fees, and trader payout. If a forced terminal settlement cannot
+collect it from the payer, LP residual equity has already absorbed the part
+that was guaranteed to receivers. The receiver's earned credit is not reduced
+retroactively.
 
 When one market's complete book is empty and no receiver in that market can
 remain entitled to its final residue, empty-book cleanup releases that market's
@@ -6715,13 +5928,13 @@ next_index >= previous_index
 
 Elapsed time must be non-negative. A position index snapshot must never exceed
 the current cumulative index from which pending value is derived. A negative raw pending delta indicates corrupted state, incorrect
-checkpoint ordering, or a decreasing index and must revert before minimum-fee
-logic or another clamp can hide it.
+checkpoint ordering, or a decreasing index and must revert before a clamp can
+hide it.
 
-EMA state may move in either signed direction because market skew can change.
-That does not permit any cumulative payment index to decrease. Directional
-funding uses separate payer-side indices; it does not reverse an existing
-index to represent a sign change.
+Market skew may move in either signed direction. That does not permit any
+cumulative payment index to decrease. Directional funding uses one index per
+paying side; it does not reverse an existing index to represent a change of
+paying side.
 
 ### 9.6 No retroactive rate changes
 
@@ -6734,7 +5947,7 @@ elapsed interval:
 3. settle the position's completed index window
 4. apply the cash, claim, or exposure mutation
 5. refresh utilization-dependent borrow rate from the resulting state
-6. take new position index snapshots and quote the minimum borrow
+6. take new position index snapshots
 ```
 
 Refreshing a rate before accruing elapsed time would reprice history and is
@@ -6760,7 +5973,7 @@ market.long_base  = sum(base_exposure of live long positions)
 market.short_base = sum(base_exposure of live short positions)
 ```
 
-Opening and increasing add exactly the exposure derived for the added size.
+Opening adds exactly the exposure derived for the added size.
 Partial decrease removes proportional base exposure using the specified
 rounding rule and re-derives risk units from resulting size. Full close,
 liquidation, and ADL remove every remaining unit of size, base exposure, and
@@ -6783,7 +5996,9 @@ total_risk_units_after * BPS
 ```
 
 Per-market size and base-exposure caps must pass in the same projected state.
-No pending action reserves capacity. Competing actions are checked in atomic
+They are also checked when an entry order is created (§7.1), which refuses an
+order that could not fit but reserves nothing. No pending action reserves
+capacity. Competing actions are checked in atomic
 settlement order, so a later action can fail even if it appeared fillable when
 created.
 
@@ -6804,23 +6019,19 @@ and final settlement decisions:
 effective_collateral =
       stored_collateral
     + funding_received
-    - receiver_funding_owed
-    - lp_funding_owed
+    - funding_owed
     - borrow_due
     + payable_pnl
 ```
 
 An open must leave the resulting position at or above initial
-margin after all entry charges and after the minimum-borrow floor
-that its new window will quote. The floor is part of pending borrow from the
-first second of the window, so admitting a position without it would accept a
-position that is already below initial margin. A partial decrease must pay every
+margin after all entry charges. A partial decrease must pay every
 completed senior obligation and leave the survivor with at least minimum
 collateral and maintenance margin. Index snapshots cannot be retaken while any old
 window obligation remains unpaid.
 
-A collateral-only addition does not retake funding or borrow snapshots or the
-quoted minimum-borrow window. It changes collateral and health only.
+A collateral-only addition does not retake funding or borrow snapshots. It
+changes collateral and health only.
 
 If an unchanged position is already liquidatable, or paying an ordinary
 failed-action keeper reward would make it unsafe, voluntary settlement cannot
@@ -6946,8 +6157,8 @@ Liquidation and ADL never charge them.
 
 
 The fee is calculated by `calculate_closing_fee` in §6.9, which is the single
-normative statement of the formula; §3.2 explains the two components and their
-caps. This section states only what must be true of the result, whatever
+normative statement of the formula; §3.2 explains the profit share and its
+cap. This section states only what must be true of the result, whatever
 arithmetic produced it:
 
 ```text
@@ -6993,10 +6204,10 @@ exception of a partial reduction's base split, which is a conservation rule
 rather than a direction rule because the two portions always sum to the
 pre-reduction base (§2.11).
 
-Each repeated time or distribution division carries its own remainder until
-its defined reset. A remainder belonging to one index, ownership stream, or
-market cannot be reused by another. A terminal exposure removal clears the
-position's proportional remainder so aggregate dust cannot survive its owner.
+The borrow index's division carries its remainder between checkpoints. A
+funding checkpoint floors its index delta and rounds the receivers' liability
+up (§4.5). A terminal exposure removal clears the position's proportional
+remainder so aggregate dust cannot survive its owner.
 
 No payer floor, fee cap, or `max` operation may be applied before checking for
 an invalid negative raw accrual.
@@ -7006,7 +6217,7 @@ an invalid negative raw accrual.
 An unexpected failure changes nothing. All state writes and token transfers in
 one operation are atomic, including:
 
-- index, timestamp, EMA, and remainder updates;
+- index, timestamp, and remainder updates;
 - position collateral and aggregate-collateral updates;
 - exposure aggregates and risk state;
 - pending-action records and reverse references;
@@ -7048,8 +6259,6 @@ Global parameters affect the complete vault.
 | `max_price_age_seconds` | Seconds | `60` | Oldest observation any action accepts (§8.6); must cover the feed's publication cadence (§12.7.4) |
 | `max_order_lifetime_seconds` | Seconds | `604,800` | Longest permitted limit-entry lifetime, one week (§8.5) |
 | `max_market_order_lifetime_seconds` | Seconds | `300` | Longest permitted market-entry lifetime, five minutes (§8.5) |
-| `min_borrow_fee_seconds` | Seconds | `900` | Duration used to quote the monetary minimum for each borrow window |
-| `funding_half_life_seconds` | Seconds | `43,200` | Shared EMA half-life used by all funding markets |
 | `risk_capacity_limit_bps` | Bps | `8,500` | Maximum admitted risk units relative to cash LP equity |
 | `base_borrow_rate_bps_day` | Bps/day on risk units | `25` | Borrow rate at zero utilization |
 | `max_variable_borrow_bps_day` | Bps/day on risk units | `250` | Maximum utilization-dependent addition to the borrow rate |
@@ -7089,7 +6298,7 @@ Every action has an independent fixed reward:
 | `keeper_expiry_reward` | `2,500,000` (`$0.25`) | Entry escrow |
 | `keeper_liquidation_reward` | `2,500,000` (`$0.25`) | Position value, then LP residual as far as it reaches |
 | `keeper_adl_reward` | `2,500,000` (`$0.25`) | Affected position value |
-| `keeper_lp_resolve_reward` | `2,500,000` (`$0.25`) | LP request escrow or released assets |
+| `keeper_lp_resolve_reward` | `2,500,000` (`$0.25`) | Deposit escrow, or collateral a withdrawal prepays at creation |
 
 Equal initial values make each successful action equally attractive to a
 keeper. The independent fields allow later tuning without coupling unrelated
@@ -7106,6 +6315,7 @@ user-selected execution budget exists.
 | `hard_cap_relatch_band_bps` | Bps | `2,500` | Growth in a latched side's positive PnL that triggers a fresh hard-cap snapshot (§6.5) |
 | `max_withdraw_utilization_bps` | Bps | `8,000` | Maximum post-withdrawal utilization |
 | `min_deposit_nav_factor_bps` | Bps | `1,000` | Minimum marked-NAV-to-cash-equity factor for an ordinary LP deposit |
+| `KEEPER_GRACE_SECONDS` | Seconds | `300` | Compile-time constant, not configuration: how long an executable decrease or close is keeper-only (§8.4) |
 | `lp_request_delay_seconds` | Seconds | Profile-specific | Delay before an LP request becomes resolvable |
 
 The initial LP request delays are operational profiles:
@@ -7129,10 +6339,8 @@ capacity bounds, forced-risk thresholds, and trader-action delay.
 | Parameter | Unit | Initial value | Meaning |
 |---|---:|---:|---|
 | `open_fee_bps` | Bps of size | `0` | Opening fee on opens |
-| `close_size_fee_bps` | Bps of size removed | `5` | Size component of the closing fee (`0.05%`) |
-| `close_pnl_fee_bps` | Bps of positive payable PnL | `1,000` | PnL component of the closing fee (`10%`) |
-| `max_funding_rate_bps_day` | Bps/day on position size | `80` | Payer funding rate at full blended skew |
-| `instant_weight_bps` | Bps | `3,000` | Weight of live skew versus EMA history |
+| `close_pnl_fee_bps` | Bps of positive payable PnL | `1,000` | Closing fee as a share of profit (`10%`) |
+| `max_funding_rate_bps_day` | Bps/day on position size | `80` | Funding rate at full skew, paid by the larger side and earned by the smaller |
 | `market_risk_factor_bps` | Bps of position size | `1,000` | Portion of notional converted into risk units |
 
 `open_fee_bps = 0` keeps opening free at activation while retaining the full
@@ -7175,8 +6383,8 @@ division is formed in 256-bit and its quotient is range-checked on the way
 back to 128 bits, so validation's job is to bound the inputs that feed those
 products, not to re-derive their headroom.
 
-The bounds that exist for arithmetic rather than economic reasons are the two
-duration caps in §2.1.1 and the ceilings on size and base exposure in §10.2.3.
+The bounds that exist for arithmetic rather than economic reasons are the
+duration cap in §2.1.1 and the ceilings on size and base exposure in §10.2.3.
 A configuration that satisfies every rule below cannot overflow any formula in
 this specification.
 
@@ -7189,11 +6397,8 @@ every keeper reward <= min_collateral
 
 0 <= min_position_lifetime  <= 86,400
 0 <  max_price_age_seconds  <= 86,400
-0 <  min_borrow_fee_seconds <= 86,400
 0 <  max_order_lifetime_seconds <= 2,592,000
 60 <= max_market_order_lifetime_seconds <= max_order_lifetime_seconds
-
-60 <= funding_half_life_seconds <= 31,536,000
 
 0 < risk_capacity_limit_bps <= BPS
 0 <= max_withdraw_utilization_bps <= BPS
@@ -7239,11 +6444,9 @@ sum(hard_cap_pnl_factor_bps for every active market side)
 
 ```text
 0 <= open_fee_bps <= BPS
-0 <= close_size_fee_bps <= BPS
 0 <= close_pnl_fee_bps <= BPS
 
 0 <= max_funding_rate_bps_day <= BPS
-0 <= instant_weight_bps <= BPS
 0 < market_risk_factor_bps <= BPS
 
 0 < maintenance_margin_bps <= initial_margin_bps <= BPS
@@ -7263,10 +6466,6 @@ recovery_pnl_factor_bps
 1 <= order_execution_delay_seconds <= 30
 ```
 
-There is deliberately no ordering relationship between the size-based and
-PnL-based closing-fee rates. The charged target is always their maximum and
-the profit caps provide the economic bound.
-
 #### 10.3.3 Configuration-update boundaries
 
 A parameter update is proposed and applied in two phases separated by
@@ -7283,22 +6482,21 @@ follows these rules:
 6. Emit the old and new values with the effective timestamp.
 
 Fields affecting borrow accrual include the base rate, variable rate, and any
-value that changes cash LP equity or admitted risk. Funding
-half-life, maximum funding rate, and instant weight require the affected
-funding window to checkpoint before replacement. Threshold changes recompute
+value that changes cash LP equity or admitted risk. A change to the maximum
+funding rate requires the affected market to checkpoint before replacement. Threshold changes recompute
 the affected risk state from one authenticated snapshot.
 
 Changing `market_risk_factor_bps` additionally requires both sides of the
 market to have zero open interest and zero risk units.
 
-The following values are frozen when an action or borrow window is created:
+The following values are frozen when an action is created:
 
 | Value | Frozen for |
 |---|---|
 | `execute_after` derived from `order_execution_delay_seconds` | Each pending trader action and attached TP/SL instruction |
 | `commit_observed_at` | Each pending trader action and attached TP/SL instruction |
 | `expires_at`, bounded at creation by the lifetime cap for its kind | Each expiring entry order |
-| `stored_minimum_borrow_fee` | Each active borrow window |
+| `reward` of an LP request | Each pending deposit or withdrawal request |
 
 A later configuration update does not rewrite these stored values. Other fee,
 reward, margin, capacity, and risk parameters are read from active
@@ -7326,8 +6524,6 @@ min_position_lifetime                = 60              # 1 minute
 max_price_age_seconds                = 60              # 1 minute
 max_order_lifetime_seconds           = 604,800         # 7 days, limit entries
 max_market_order_lifetime_seconds    = 300             # 5 minutes, market entries
-min_borrow_fee_seconds               = 900             # 15 minutes
-funding_half_life_seconds            = 43,200          # 12 hours
 risk_capacity_limit_bps              = 8,500           # 85%
 base_borrow_rate_bps_day             = 25
 max_variable_borrow_bps_day          = 250
@@ -7354,10 +6550,8 @@ keeper_lp_resolve_reward             = 2,500,000        # $0.25
 
 PER MARKET
 open_fee_bps                         = 0                # 0% of size added
-close_size_fee_bps                   = 5                # 0.05% of size removed
 close_pnl_fee_bps                    = 1,000            # 10% of payable PnL
 max_funding_rate_bps_day             = 80
-instant_weight_bps                   = 3,000            # 30% live skew
 market_risk_factor_bps               = 1,000            # 10% of notional
 initial_margin_bps                   = 500              # 5%
 maintenance_margin_bps               = 250              # 2.5%
@@ -7378,8 +6572,9 @@ production environment               = 86,400           # 1 day
 ```
 
 Parameters this protocol does not have are absent rather than present and set
-to zero: there are no skew-tiered opening or closing fees, no minimum borrow
-index delta, no keeper revenue share, no keeper reserve, no user execution
+to zero: there are no skew-tiered opening or closing fees, no size-based
+closing fee, no minimum borrow charge, no funding memory or smoothing
+parameter, no keeper revenue share, no keeper reserve, no user execution
 budget, no percentage liquidation or ADL reward, no maximum ADL reward, and no
 insolvency-touch reward.
 
@@ -7397,9 +6592,7 @@ market_risk_factor_bps             = 1,000       # 10% of size
 initial_margin_bps                 = 500         # 5% of size
 maintenance_margin_bps             = 250         # 2.5% of size
 open_fee_bps                       = 0
-close_size_fee_bps                 = 5           # 0.05% of size removed
 close_pnl_fee_bps                  = 1,000       # 10% of payable PnL
-min_borrow_fee_seconds             = 900         # 15 minutes
 every keeper reward                = $0.25
 ```
 
@@ -7438,11 +6631,7 @@ position collateral = $5,100.00 - $0.00 - $0.25
 initial margin       = ceil($100,000 * 5%)
                     = $5,000.00
 
-projected minimum borrow at 25 bps/day on $10,000 risk units
-                     = ceil($10,000 * 25 / 10,000 * 900 / 86,400)
-                     = $0.2604167
-
-$5,099.75 >= $5,000.2604167                 => margin passes
+$5,099.75 >= $5,000.00                      => margin passes
 post-settlement risk units pass capacity    => capacity passes
 ```
 
@@ -7472,15 +6661,13 @@ The action record and its complete escrow label are removed. The keeper and
 refund transfers total the original `$5,100`, so no cash or claim is stranded.
 The failed action cannot retry at another price.
 
-### 11.3 Profitable close below the size-fee threshold
+### 11.3 A small profitable close
 
 A `$100,000` position has `$5,000` stored collateral and closes with `$30` of
-positive payable price PnL. It has no funding. The 15-minute minimum borrow
-quote was made at `25` bps/day on `$10,000` risk units:
+positive payable price PnL. It has no funding. It was open for 15 minutes at
+`25` bps/day on `$10,000` risk units:
 
 ```text
-actual short-window borrow < minimum
-
 borrow due = ceil(
     $10,000 * 25 / 10,000 * 900 / 86,400
 ) = $0.2604167
@@ -7491,18 +6678,14 @@ close reward = $0.25
 The closing-fee calculation is:
 
 ```text
-size component = ceil($100,000 * 0.05%) = $50.00
-pnl component  = ceil($30 * 10%)         = $3.00
-target         = max($50, $3)            = $50.00
-nominal fee    = min($30, $50)           = $30.00
+nominal fee = ceil($30 * 10%) = $3.00
 
 profit after senior items =
     $30.00 - $0.2604167 - $0.25
   = $29.4895833
 
-collected closing fee = min($30.00, $29.4895833)
-                      = $29.4895833
-waived closing fee    = $0.5104167
+collected closing fee = min($3.00, $29.4895833)
+                      = $3.00
 ```
 
 Final settlement is:
@@ -7512,26 +6695,25 @@ starting collateral      $5,000.0000000
 + payable PnL                $30.0000000
 - borrow                      $0.2604167
 - keeper reward               $0.2500000
-- closing fee                $29.4895833
+- closing fee                 $3.0000000
 ------------------------------------------------
-trader payout             $5,000.0000000
+trader payout             $5,026.4895833
 ```
 
-The trader keeps all original collateral but none of this small price profit.
-The closing fee did not consume collateral; senior charges reduced how much of
-the nominal closing fee was collectible.
+The fee is a tenth of the price profit however small that profit is, and a
+close with no price profit pays none.
 
 The collected closing fee splits as:
 
 ```text
-LP residual       = floor($29.4895833 * 90%) = $26.5406249
-protocol claim    =                         =  $2.9489584
+LP residual       = floor($3.00 * 90%) = $2.70
+protocol claim    =                    = $0.30
 ```
 
 The borrow splits into `$0.2343750` for LP residual and `$0.0260417` for the
 protocol.
 
-### 11.4 Profitable close where the PnL fee dominates
+### 11.4 A large profitable close
 
 A `$100,000` position with `$5,000` stored collateral closes after one day
 with `$2,000` of payable price PnL. The borrow rate was a constant `87.5`
@@ -7541,9 +6723,7 @@ bps/day on its `$10,000` risk units:
 borrow due = $10,000 * 0.875% = $87.50
 close reward = $0.25
 
-size component = $100,000 * 0.05% = $50.00
-pnl component  = $2,000 * 10%      = $200.00
-nominal fee    = max($50, $200)     = $200.00
+nominal fee = $2,000 * 10% = $200.00
 
 profit after senior items = $2,000 - $87.50 - $0.25
                           = $1,912.25
@@ -7617,8 +6797,7 @@ At this checkpoint the complete old position window contains:
 
 ```text
 funding received              = $10.00
-receiver-backed funding owed  =  $5.00
-LP-backed funding owed        =  $2.00
+funding owed                  =  $7.00
 borrow due                    =  $1.00
 decrease reward               =  $0.25
 ```
@@ -7626,12 +6805,10 @@ decrease reward               =  $0.25
 The closing fee on the removed portion is:
 
 ```text
-size component = $25,000 * 0.05% = $12.50
-pnl component  = $1,000 * 10%     = $100.00
-nominal fee    = $100.00
+nominal fee = $1,000 * 10% = $100.00
 
 profit after senior items =
-    $1,000 + $10 - $5 - $2 - $1 - $0.25
+    $1,000 + $10 - $7 - $1 - $0.25
   = $1,001.75
 
 collected closing fee = $100.00
@@ -7642,8 +6819,7 @@ Capitalization and mutation leave:
 ```text
 starting stored collateral      $10,000.00
 + funding received                  $10.00
-- receiver funding                   $5.00
-- LP funding                         $2.00
+- funding owed                       $7.00
 - borrow                             $1.00
 + realized payable PnL            $1,000.00
 - decrease reward                    $0.25
@@ -7655,29 +6831,25 @@ resulting size                   $75,000.00
 
 No cash is paid out during the decrease; residual realized profit remains
 position collateral. The old funding and borrow windows are fully settled.
-If the refreshed post-decrease borrow rate is `30` bps/day, the new `$7,500`
-risk exposure starts with:
-
-```text
-new minimum borrow =
-    $7,500 * 0.30% * 15 / 1,440
-  = $0.2343750
-```
+The surviving `$7,500` of risk exposure starts a new borrow window with
+nothing owed.
 
 ### 11.8 Funding payer and receiver
 
-A settled market has `$400,000` long and `$100,000` short at a common price.
-The skew EMA has converged, so blended skew is `0.6` and longs pay. With an
-`80` bps/day maximum funding rate:
+A market has `$400,000` of long size and `$100,000` of short size, unchanged
+for one day. Its skew is `0.6` and longs pay. With an `80` bps/day maximum
+funding rate:
 
 ```text
-payer rate = 80 * 0.6^2 = 28.8 bps/day
-long payer flow = $400,000 * 0.288% = $1,152.00
+rate = 80 * 0.6^2 = 28.8 bps/day
 
-receiver fraction = $100,000 / $400,000 = 25%
-receiver-backed funding = $1,152 * 25% = $288.00
-LP-backed funding       = $1,152 - $288 = $864.00
+longs pay    = $400,000 * 0.288% = $1,152.00
+shorts earn  = $100,000 * 0.288% =   $288.00
+LPs keep     = $1,152 - $288     =   $864.00
 ```
+
+The `$288` became a receiver claim as it accrued; the `$864` is never a claim
+and reaches LP residual equity when the longs pay.
 
 Assume both sides close flat after one day and the borrow rate was `87.5`
 bps/day on risk units:
@@ -7842,115 +7014,6 @@ cannot later execute. A valid later reward increase would use the new active
 expiry reward, bounded by `min_collateral`, with the remainder refunded in the
 same way.
 
-### 11.12 Funding window split at a sign change
-
-This is the conformance case for §6.2.1. Every integer below is the output of
-the specified algorithm and an implementation must reproduce all of them.
-
-A market has `110` base units long and `90` short, so live skew is exactly
-`+0.1`. Its EMA still carries a strongly short-dominated history at `-0.5`. Two
-days elapse with the book unchanged:
-
-```text
-long_base                 = 1,100,000,000
-short_base                =   900,000,000
-skew_ema (E0)             = -50,000,000,000,000      # -0.5
-instant_weight_bps        = 3,000                    # w = 0.3
-funding_half_life_seconds = 43,200                   # H = 12 hours
-max_funding_rate_bps_day  = 80
-elapsed                   = 172,800                  # 2 days = 4 half-lives
-```
-
-The coefficients and endpoints:
-
-```text
-S       =  10,000,000,000,000        # +0.1
-A       =  10,000,000,000,000
-B       = -42,000,000,000,000        # 0.7 * (E0 - S)
-d_end   =   6,250,000,000,000        # 2^-4, exactly
-
-I_start = A + B          = -32,000,000,000,000      # shorts pay
-I_end   = A + B * d_end  =  +7,375,000,000,000      # longs pay
-```
-
-The endpoints disagree in sign, so the window splits. Had the test compared
-`A + B` against `A` instead, it would also have said "split" — but so would it
-for a ten-minute window of this same book, where `I` never changes sign at all
-and `t_star` lands a day beyond the window's end. That is the case §2.1.2
-exists to exclude:
-
-```text
-d_star = 23,809,523,809,523          # |A| / |B|, and d_end < d_star < 1
-t_star = 8,944,081,896,490,632,000   # INDEX_PRECISION-scaled: 89,440.8189649 s
-```
-
-Segment one, `t = 0` to `t_star`, shorts paying, `d` running from `1` to
-`d_star`:
-
-```text
-j1                 = 4,748,527,677,440,332,098
-j2                 = 2,939,564,752,701,152,030
-quadratic_integral = 20,910,371,643,640,164,186,000,000,000,000
-```
-
-Segment two, `t = t_star` to `172,800`, longs paying, `d` running from
-`d_star` to `d_end`:
-
-```text
-j1                 = 1,094,387,238,160,014,457
-j2                 =   164,483,796,211,532,077
-quadratic_integral =  2,044,559,468,136,672,399,480,000,000,000
-```
-
-The additivity property of §4.6 holds exactly here. Integrating the window as
-one segment gives `22,954,931,111,776,836,585,480,000,000,000`, and the two
-segments sum to precisely that — a difference of zero, not merely one inside
-`DECAY_TOLERANCE`. Against a 60-digit evaluation of the closed form the three
-integrals are off by `-4.4e-15`, `6.7e-14`, and `1.9e-15` relative. The signs
-differ: the composite integral is not one-directional even though each
-primitive inside it is, because `B` is negative and the `2*A*B*j1` term
-inverts the direction of its truncation. A test asserting one-sided error on
-the integral is testing something the specification does not claim.
-
-An earlier revision of this example integrated with `t_star` floored to
-`89,440` whole seconds. Its segment integrals were off by `-3.9e-6` and
-`4.0e-5` relative — seven orders of magnitude outside `DECAY_TOLERANCE` —
-because a whole-second `t_star` and an exact `d_star` no longer describe the
-same instant (§2.1.2).
-
-Carrying segment one into §6.2 with `$1,000,000` of short size paying and
-`$1,100,000` of long size receiving — longs have more base than shorts, so the
-receiver fraction is one whole and nothing goes to LPs:
-
-```text
-receiver_backed_payer_index_short += 19,361,455,225
-    carried remainder                51,213,134,880,000,000,000,000
-
-receiver_backing_scaled = 1,000,000 * 10^7 * 19,361,455,225
-
-liability_delta         = 1,936,145,522          # $193.6145522
-    carried remainder      50,000,000,000,000
-
-receiver_index_long    += 17,601,322,931
-    carried remainder      9,000,000,000,000
-```
-
-And the EMA advances for the whole window regardless of the split:
-
-```text
-ema_after = 6,250,000,000,000            # +0.0625 = S + (E0 - S) * d_end
-I_end     = 7,375,000,000,000            # +0.07375, the blended skew
-```
-
-An earlier revision printed `7,375,000,000,000` as `ema_after`. That figure is
-the blended skew `I_end = A + B * d_end`, not the EMA: the EMA carries no
-instant weight, so it is `0.1 + (-0.6) / 16 = 0.0625`.
-
-Two days of a book that is only mildly long-skewed have moved the EMA from
-`-0.5` to `+0.0625`, and along the way the short side paid for the first
-twenty-five hours on the strength of its own history before the long side took
-over. That is the mechanism of §3.4.2 doing exactly what it is for.
-
 ## 12. Operational contract
 
 Sections 2 through 11 define the economics. This section defines what the
@@ -8065,7 +7128,8 @@ an unpause that may never come.
 | Settle a pending entry | Terminates as an expected failure |
 | Cancel a limit order, clean up an expired order | Allowed |
 | Add collateral | Allowed |
-| Decrease, close, take-profit, stop-loss | Allowed |
+| Decrease, close, take-profit, stop-loss | Allowed, under the caller rules of §7.0 |
+| Cancel a decrease or close past its grace period | Allowed |
 | Liquidation, ADL | Allowed |
 | Create or resolve an LP request | Rejected; pending requests wait (vault pause or protocol pause) |
 | Disable a market / enable a market | Allowed / `unpause_authority` only |
@@ -8107,6 +7171,14 @@ should be distinct keys.
 | `unpause_authority` | Clear `paused` and re-enable a market |
 | `oracle_authority` | Propose and cancel a replacement price feed (`configuration_authority` may also cancel one, so revoking a compromised oracle key is enough to stop its proposal) |
 | `protocol_recipient` | Claim accumulated protocol revenue |
+| `KEEPER` | Settle market and limit entries, take-profit, stop-loss, and ADL; settle a decrease or close during its grace period (§7.0) |
+
+`KEEPER` is an allowlist of settlement callers, not an authority over funds
+or configuration. It decides who may choose the settling observation where
+that choice has value to the party who would otherwise make it. Liquidation,
+expired-entry cleanup, index checkpoints, and LP request resolution need no
+role, and a decrease or close stops needing one `KEEPER_GRACE_SECONDS` after
+it becomes executable (§8.4).
 
 Pausing and unpausing are split on purpose. Pausing is a safety action whose
 worst case is lost volume, so it should sit behind a fast key that can act
@@ -8152,6 +7224,14 @@ that bound a proposal validated against a book and an intent that no longer
 exist would remain a standing capability for anyone to land at the moment of
 their choosing. The proposing authority can also withdraw a proposal at any
 time before it is applied.
+
+At most one proposal of each kind is pending — one global, one per market —
+and a newer decision always displaces an older one. A change that installs at
+once under the exemptions below removes the pending proposal of the same kind
+as it does so, and deregistering a market removes that market's pending
+proposal. Otherwise a delayed proposal written against the old configuration
+could later be applied over the conservative change that was made after it, or
+onto a market that no longer exists.
 
 A price feed change follows the same two phases under `oracle_authority`. The
 feed decides every fill and every liquidation, so repointing it is not one of
@@ -8301,6 +7381,11 @@ Expected terminal failures are not errors. Slippage, insufficient capacity, an
 exposure cap, and a blocked market side all complete successfully and record
 `Failed` with a reason (§8.9). They appear in results, not in error codes.
 
+The exposure cap is the one condition with both forms, because it is checked
+twice. At settlement it is the `Failed` reason above. At order creation it
+reverts with the position manager's `ExposureCapExceeded` (code `34`), a
+`State` error: nothing was committed, so there is nothing to terminate.
+
 ### 12.6 Emitted results
 
 Every terminal outcome emits exactly one structured event. Events are the only
@@ -8328,11 +7413,12 @@ The required events and the fields a consumer cannot do without:
 | `ActionFailed` | action id, kind, reason, keeper reward paid, owner refund |
 | `ActionCancelled` / `ActionExpired` | action id, refund, keeper reward |
 | `PositionOpened` | position id, owner, direction, size, base exposure, collateral, entry price |
-| `PositionChanged` | position id, size and base delta, realized payable PnL, every senior item collected, closing fee, resulting state |
-| `PositionClosed` | position id, reason, payable PnL, profit the vault could not pay, senior items, closing fee, payout, unpaid amounts |
+| `PositionChanged` | position id, size and base delta, realized payable PnL, every senior item collected (funding as one `funding_paid` amount), closing fee, resulting state |
+| `PositionClosed` | position id, reason, payable PnL, profit the vault could not pay, senior items (funding as one `funding_paid` amount), closing fee, payout, unpaid amounts |
 | `Liquidated` | position id, effective collateral, threshold, reward from position, reward from LP, unpaid reward, bad debt |
 | `Deleveraged` | position id, side factor before and after, payout factor applied, payable PnL, reward |
-| `FundingCheckpoint` | market, payer side per segment, index deltas, liability delta, EMA after |
+| `FundingCheckpoint` | market, payer side, index delta, amount newly owed to receivers, elapsed seconds |
+| `MarketCheckpoint` | market, both funding indexes (`long_pays_index`, `short_pays_index`), side aggregates |
 | `BorrowCheckpoint` | index delta, rate applied, rate after |
 | `RiskStateChanged` | market, side, previous state, next state, PnL factor |
 | `RevenueDistributed` | source, collected amount, LP and protocol shares |
@@ -8468,27 +7554,30 @@ because of how the surrounding world behaves, or they do not hold at all and
 the exposure is accepted. Each entry names what is assumed, what happens if
 the assumption fails, and what bounds the damage.
 
-#### 12.8.1 There is a competing keeper
+#### 12.8.1 An allowlisted keeper settles promptly
 
-Almost every settlement in this protocol is performed by whoever cares to
-perform it, paid a fixed reward. The design leans on that in one place where a
-rule would otherwise be needed: whoever chooses *when* to settle also chooses
-*which price* settles, and the protocol never names a mandatory observation.
+Whoever chooses *when* to settle also chooses *which price* settles, and the
+protocol never names a mandatory observation. Where that choice is worth
+something to the trader — an entry, a take-profit, a stop-loss, a decrease or
+close — only an account holding `KEEPER` may make it (§7.0). The trader
+cannot settle their own action at the observation they prefer.
 
-The answer everywhere is the same. A keeper earns the same reward for
-settling immediately and for settling late, and any keeper can take the
-reward, so the first observation after `execute_after` is the one that pays.
-The party with an interest in waiting does not control the timing, because
-waiting hands the reward to someone else.
+That is a rule about who, not about when. Nothing obliges a keeper to settle
+at the first qualifying observation, and the design assumes the allowlisted
+keepers do so and have no position in the outcome. If a keeper is slow, an
+entry runs as an option until its deadline: the lifetime caps of §8.5 — five
+minutes for a market entry, a week for a limit one — bound it. If a keeper is
+absent, an exit is not trapped: after `KEEPER_GRACE_SECONDS` anyone may settle
+a decrease or close and its owner may cancel it (§8.4), at the cost that the
+owner then holds the timing choice. If a keeper is dishonest, it can pick
+among the observations inside `max_price_age_seconds` for every action it is
+allowed to settle; the allowlist is the only thing that addresses that, which
+makes the set of `KEEPER` holders the assumption most worth monitoring.
 
-If no competing keeper exists, that reasoning fails and every trader-committed
-action becomes a free option running until its deadline. What bounds it:
-the entry lifetime caps of §8.5 — five minutes for a market entry, a week for
-a limit one — and for position mutations the fact
-that the holder already owns the position and gains no right by committing
-(§8.5). What does not bound it is anything else, and a deployment with a
-single keeper — or one operated only by the protocol itself — should treat
-this as the assumption most worth monitoring.
+Take-profit, stop-loss, and ADL have no fallback caller. Without a keeper they
+do not execute; the position stays open and its holder exits by an ordinary
+close. Liquidation never depends on the allowlist: any account may perform it
+and take the reward.
 
 The fixed `$0.25` reward is the whole incentive. It is not indexed to position
 size, gas price, or urgency, so it is a bet that settling remains profitable
@@ -8517,24 +7606,21 @@ address a trader who is simply better informed over minutes or hours. That
 exposure sits with LPs and is compensated by fee and borrow revenue, not
 eliminated.
 
-#### 12.8.3 Funding is measured on base and charged on size
+#### 12.8.3 Funding is measured and charged on size
 
-Skew, and therefore who pays, is derived from base exposure (§3.4.1). The
-payer's obligation and the receiver's credit are both per unit of position
-size (§3.4.4). The two bases differ whenever the sides entered at different
-average prices.
+Skew, and therefore who pays and at what rate, is derived from each side's
+position size (§3.4.1), and both the payer's obligation and the receiver's
+credit are per unit of position size (§3.4.4). One quantity answers both
+questions, which is what makes the receivers' total always covered by the
+payers' total (§9.3).
 
-The aggregate is unaffected: the receiver-backed portion can never exceed the
-payer flow, and the split between receiver-backed and LP-backed is exact. What
-shifts is distribution — the credit per unit of receiver size does not exactly
-track the offsetting exposure that unit provides.
-
-Using base for both would make the fee base move with entry price, so a
-position's funding obligation would depend on where it opened rather than on
-what it is worth. Using size for both would make skew insensitive to the
-actual directional exposure the market carries. Each quantity is used where it
-answers the right question, and the residual is a distribution effect between
-receivers rather than a leak.
+What size does not measure is the price risk LPs carry. That depends on base
+exposure, and the two differ whenever the sides entered at different average
+prices: a market can be balanced in size while LPs are net exposed in base, or
+the reverse. Funding therefore tracks the imbalance of committed notional, not
+the vault's exact directional exposure. The base-exposure caps (§10.2.3) and
+the side PnL thresholds (§6.5) bound that exposure directly; funding is not
+relied on to do so.
 
 #### 12.8.4 The oracle answers, and the token behaves
 

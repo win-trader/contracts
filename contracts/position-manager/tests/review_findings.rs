@@ -68,49 +68,6 @@ fn two_longs(p: &Protocol) -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------
-// C1 — a funding sign change must never freeze a market
-// ---------------------------------------------------------------------------
-
-/// C1 — a short-dominated history under a book that is now long-dominated
-/// makes the blended skew cross zero **upward**. §6.2.1's split divides by
-/// `B`, which is negative in that direction, and a failed checkpoint never
-/// advances: every later accrual on the market failed with it, so no close,
-/// liquidation, ADL, or LP resolution could run again.
-#[test]
-fn c1_an_upward_funding_sign_change_does_not_freeze_the_market() {
-    let p = Protocol::new();
-    let c = p.pm();
-
-    let shorter = Address::generate(&p.env);
-    p.mint(&shorter, usd(100_000));
-    p.open(&shorter, false, usd(100_000), usd(10_000));
-    let long = p.open_position();
-    p.open(&p.trader.clone(), true, usd(200_000), usd(20_000));
-    assert_eq!(
-        c.get_market(&p.market).current_payer_side,
-        PayerSide::Short,
-        "the EMA still remembers the short book, so shorts pay first"
-    );
-
-    // Live skew is +0.5 against an EMA of about -1, so the blended skew
-    // crosses zero roughly 12.8 hours in. Checkpoint hourly across it.
-    for hour in 1..=24 {
-        p.observe(3_600, FILL);
-        assert!(
-            c.try_update_indices(&p.keeper, &p.market).is_ok(),
-            "hour {hour}: a funding checkpoint must never revert on a sign change"
-        );
-    }
-    assert_eq!(c.get_market(&p.market).current_payer_side, PayerSide::Long);
-
-    // And the market still settles.
-    let close = c.create_close(&long, &0);
-    p.observe(6, FILL);
-    assert_eq!(c.settle_close(&p.keeper, &close), ActionOutcome::Executed);
-    p.assert_conserved("after trading through an upward funding sign change");
-}
-
-// ---------------------------------------------------------------------------
 // H2 — no participant can veto a settlement by refusing to receive
 // ---------------------------------------------------------------------------
 
@@ -124,6 +81,9 @@ fn h2_an_lp_who_cannot_receive_does_not_freeze_the_withdrawal_queue() {
     deposit(&p, &stuck, usd(10_000));
     deposit(&p, &patient, usd(10_000));
 
+    // A withdrawal prepays its resolve reward in the asset.
+    p.mint(&stuck, defaults::global_config().keeper_rewards.lp_resolve);
+    p.mint(&patient, defaults::global_config().keeper_rewards.lp_resolve);
     stop_receiving(&p, &stuck);
     router.request_withdrawal(&stuck, &(p.shares(&stuck) / 2));
     let second = router.request_withdrawal(&patient, &(p.shares(&patient) / 2));
@@ -270,42 +230,40 @@ fn h3_a_future_dated_observation_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// M4 — a half-life change must not reprice elapsed time
+// M4 — a funding-rate change must not reprice elapsed time
 // ---------------------------------------------------------------------------
 
-/// M4 — `apply_global_config` checkpointed borrow but not funding, so a new
-/// `funding_half_life_seconds` priced every market's open window since its
-/// last checkpoint — §9.6's retroactive repricing.
+/// M4 — a new `max_funding_rate_bps_day` must not price the time since the
+/// market's last checkpoint — §9.6's retroactive repricing.
 #[test]
-fn m4_a_funding_half_life_change_does_not_reprice_the_elapsed_window() {
-    let indices_after_timelock = |apply_change: bool| -> (i128, i128) {
+fn m4_a_funding_rate_change_does_not_reprice_the_elapsed_window() {
+    let index_after_timelock = |apply_change: bool| -> i128 {
         let p = Protocol::new();
         let c = p.pm();
-        // Long-first then a smaller short: live skew +0.5 under an EMA of
-        // +1, so the EMA — and therefore the half-life — drives funding.
         p.open(&p.trader.clone(), true, usd(300_000), usd(20_000));
         let shorter = Address::generate(&p.env);
         p.mint(&shorter, usd(100_000));
         p.open(&shorter, false, usd(100_000), usd(10_000));
 
         if apply_change {
-            let mut faster = defaults::global_config();
-            faster.funding_half_life_seconds = 3_600;
-            p.gov().propose_global_config(&p.admin, &faster);
+            let mut cheaper = c.get_market(&p.market).config;
+            cheaper.max_funding_rate_bps_day /= 4;
+            p.gov().propose_market_config(&p.admin, &p.market, &cheaper);
         }
         p.observe(defaults::CONFIG_TIMELOCK_SECONDS, FILL);
         if apply_change {
-            p.gov().apply_global_config(&p.keeper);
+            p.gov().apply_market_config(&p.keeper, &p.market);
         }
         c.update_indices(&p.keeper, &p.market);
-        let m = c.get_market(&p.market);
-        (m.lp_backed_index_long, m.receiver_backed_index_long)
+        c.get_market(&p.market).long_pays_index
     };
 
+    let unchanged = index_after_timelock(false);
+    assert!(unchanged > 0);
     assert_eq!(
-        indices_after_timelock(true),
-        indices_after_timelock(false),
-        "the 48 hours before the change are priced under the half-life that governed them"
+        index_after_timelock(true),
+        unchanged,
+        "the 48 hours before the change are priced under the rate that governed them"
     );
 }
 
@@ -354,6 +312,7 @@ fn m6_a_withdrawal_that_would_push_a_side_into_adl_fails() {
     assert_eq!(p.snapshot().deleveraging_side_count, 0);
 
     // Paying out ~$433,000 leaves ~$1.07M of equity: 525 bps, ADL.
+    p.mint(&lp, defaults::global_config().keeper_rewards.lp_resolve);
     p.router_client()
         .request_withdrawal(&lp, &(p.shares(&lp) * 9 / 10));
     p.observe(defaults::LP_REQUEST_DELAY_LOCAL, marked);

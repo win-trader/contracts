@@ -47,6 +47,7 @@ pub fn build_snapshot(
     let shortfall = core::cmp::max(math::sub(env, claims, physical), 0);
     let equity = ledger.cash_lp_equity(env, physical);
     let mut aggregate_pnl_numerator = 0i128;
+    let mut collectible_loss = 0i128;
     let mut restricted_side_count = 0u32;
     let mut deleveraging_side_count = 0u32;
     let mut min_equity_clear_of_adl = 0i128;
@@ -82,6 +83,17 @@ pub fn build_snapshot(
                 core::cmp::max(short_num, 0),
             ),
         );
+
+        // A losing side owes LPs its loss, up to the collateral that backs it.
+        for (num, side) in [(long_num, &market.long), (short_num, &market.short)] {
+            if num < 0 {
+                collectible_loss = math::add(
+                    env,
+                    collectible_loss,
+                    core::cmp::min(-num / PRICE_PRECISION, side.stored_collateral_total),
+                );
+            }
+        }
 
         let assessment = risk::assess(env, &market, price, equity);
         if mutate_risk {
@@ -131,6 +143,7 @@ pub fn build_snapshot(
             0,
         ),
         vault_nav: nav,
+        deposit_nav: math::add(env, nav, collectible_loss),
         total_risk_units: ledger.total_risk_units,
         open_position_count: ledger.open_position_count,
         restricted_side_count,

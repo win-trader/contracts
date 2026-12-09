@@ -34,7 +34,8 @@ Ten accounts, each a separate key, all funded with XLM:
 | oracle | ORACLE (feed proposals) | Cold |
 | protocol | PROTOCOL | Cold |
 | binance-oracle, kucoin-oracle | cex-feed publishers | Hot, on the publisher host |
-| keeper | settles; earns rewards | Hot, on the backend host |
+| keeper | KEEPER (granted by `deploy.sh`): the only account that settles opens, take-profit, stop-loss and ADL; earns rewards | Hot, on the backend host |
+| keeper backup (optional) | KEEPER, granted when `KEEPER_BACKUP_ADDR` is set at deploy. Without it nobody can run ADL or settle opens and triggers while the keeper is down | Hot, on a different host from the keeper |
 | LP | the operator's seed USDC | Wallet |
 
 `deploy.sh` refuses a mainnet run if any role equals admin or UPGRADER equals
@@ -67,7 +68,10 @@ Then, in order:
    user's own risk. Nothing on-chain limits LP deposits.
 6. The app's order form caps a bet at $5 of collateral. The contracts have no
    per-position limit: a direct caller can open up to the side's remaining
-   open interest.
+   open interest. An order that does not fit under the cap is refused when
+   it is submitted.
+   The app's withdrawal form must check the LP holds the resolve reward
+   (`KEEPER_REWARD`, $0.02 here) in USDC: a withdrawal prepays it.
 7. Open, close, and liquidate a $1 position yourself before telling anyone.
 
 ## Watch
@@ -97,6 +101,10 @@ anyone applies it. Lowering caps or raising margin applies immediately.
 Do not raise any limit before both of these are done:
 
 - The audit of the deployed commit is complete and its findings are resolved.
+  The deployed commit differs from the one the auditor first read: the
+  closing fee is a share of profit only, the minimum borrow charge is gone,
+  funding follows live skew, settlement needs the KEEPER role, deposits price
+  in trader losses, and withdrawals prepay their reward.
 - The price feed has a defence against both sources moving together (K-1): a
   third-party provider, more publishers, or a bound on the move between
   consecutive prices. The two publishers also run on separate hosts by then.

@@ -306,8 +306,7 @@ pub fn effective_collateral(
 ) -> i128 {
     let mut value = math::add(env, stored_collateral, payable_pnl);
     value = math::add(env, value, pending.funding_received);
-    value = math::sub(env, value, pending.funding_paid_to_receivers);
-    value = math::sub(env, value, pending.funding_paid_to_lps);
+    value = math::sub(env, value, pending.funding_paid);
     math::sub(env, value, pending.borrow)
 }
 

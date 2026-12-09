@@ -251,6 +251,7 @@ impl Walk<'_> {
             rc.try_request_deposit(&lp, &usd(5_000 + (r % 4) as i128 * 5_000))
         } else {
             let shares = p.shares(&lp) / 2;
+            p.mint(&lp, defaults::global_config().keeper_rewards.lp_resolve);
             rc.try_request_withdrawal(&lp, &shares)
         };
         if let Ok(Ok(id)) = request {

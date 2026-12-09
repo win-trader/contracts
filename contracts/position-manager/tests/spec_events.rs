@@ -233,8 +233,7 @@ fn a_close_event_reproduces_the_cash_it_moved() {
 
     // The waterfall, rebuilt from the event's own fields.
     let rebuilt = stored + int(&p, e, "payable_pnl") + int(&p, e, "funding_received")
-        - int(&p, e, "receiver_funding_paid")
-        - int(&p, e, "lp_funding_paid")
+        - int(&p, e, "funding_paid")
         - int(&p, e, "borrow_paid")
         - int(&p, e, "closing_fee")
         - int(&p, e, "keeper_reward");
@@ -338,3 +337,50 @@ fn a_liquidation_event_reports_the_reward_split_and_the_bad_debt() {
 }
 
 
+
+/// The closing fee is a share of profit and nothing else: exactly
+/// `ceil(payable_pnl × close_pnl_fee_bps / BPS)`, with no size-based floor.
+#[test]
+fn a_profitable_close_pays_exactly_the_profit_share() {
+    let p = Protocol::new();
+    let c = p.pm();
+    let id = p.open_position();
+
+    p.observe(defaults::MIN_POSITION_LIFETIME, usd(55_000));
+    let close = c.create_close(&id, &0);
+    p.observe(6, usd(55_000));
+    c.settle_close(&p.keeper, &close);
+
+    let e = &payloads(&p, "posclose")[0];
+    let payable = int(&p, e, "payable_pnl");
+    let bps = defaults::CLOSE_PNL_FEE_BPS as i128;
+    assert!(payable > 0, "the fixture needs a profitable close");
+    assert_eq!(
+        int(&p, e, "closing_fee"),
+        (payable * bps + shared::constants::BPS - 1) / shared::constants::BPS,
+    );
+}
+
+/// Borrow is charged for the time held and nothing more: there is no minimum
+/// charge, so holding twice as long costs twice as much even for a position
+/// closed within minutes.
+#[test]
+fn borrow_is_proportional_to_time_held_with_no_minimum() {
+    fn borrow_paid(extra_wait: u64) -> i128 {
+        let p = Protocol::new();
+        let c = p.pm();
+        let id = p.open_position();
+        p.observe(defaults::MIN_POSITION_LIFETIME + extra_wait, FILL);
+        let close = c.create_close(&id, &0);
+        p.observe(6, FILL);
+        c.settle_close(&p.keeper, &close);
+        int(&p, &payloads(&p, "posclose")[0], "borrow_paid")
+    }
+    // Held 66 seconds and 132 seconds.
+    let (short, long) = (borrow_paid(0), borrow_paid(66));
+    assert!(short > 0, "the fixture needs a nonzero borrow charge");
+    assert!(
+        (long - 2 * short).abs() <= 2,
+        "66s cost {short}, 132s cost {long}"
+    );
+}

@@ -104,10 +104,16 @@ fn create_entry(
         panic_with_error!(env, PositionManagerError::InvalidOrder);
     }
 
-    if math::base_added(env, request.size, commit.price, request.is_long) <= 0
+    let base_added = math::base_added(env, request.size, commit.price, request.is_long);
+    if base_added <= 0
         || math::risk_units_for(env, request.size, market.config.market_risk_factor_bps) <= 0
     {
         panic_with_error!(env, PositionManagerError::InvalidAmount);
+    }
+    // Checked again at settlement; here it stops an order that cannot fit
+    // from being accepted, escrowed and then charged a failure reward.
+    if exceeds_side_caps(env, &market, request.is_long, request.size, base_added) {
+        panic_with_error!(env, PositionManagerError::ExposureCapExceeded);
     }
 
     let opening_fee = fees::calculate_opening_fee(env, request.size, &market.config);
@@ -171,7 +177,7 @@ fn settle_entry(
     action_id: u64,
     entry: &EntryKind,
 ) -> ActionOutcome {
-    keeper_address.require_auth();
+    crate::auth::require_keeper(env, &keeper_address);
 
     let mut action = action::load(env, action_id, entry.kind);
     let open = action
@@ -331,14 +337,7 @@ fn preflight(
     }
 
     let projected_risk = math::add(env, ledger.total_risk_units, exposure.risk_added);
-    let projected_rate = borrow::rate_at(env, projected_risk, projected_equity);
-    let projected_minimum = borrow::projected_minimum(env, projected_rate, exposure.risk_added);
-    let required = math::add(
-        env,
-        risk::initial_requirement(env, open.size, &market.config),
-        projected_minimum,
-    );
-    if after_charges < required {
+    if after_charges < risk::initial_requirement(env, open.size, &market.config) {
         return Some(FailureReason::InsufficientCollateral);
     }
 
@@ -352,7 +351,15 @@ fn preflight(
         return Some(FailureReason::CapacityExceeded);
     }
 
-    let (size_cap, base_cap) = if open.is_long {
+    if exceeds_side_caps(env, market, open.is_long, open.size, exposure.base_added) {
+        return Some(FailureReason::ExposureCapExceeded);
+    }
+    None
+}
+
+fn exceeds_side_caps(env: &Env, market: &Market, is_long: bool, size: i128, base: i128) -> bool {
+    let side = market.side(is_long);
+    let (size_cap, base_cap) = if is_long {
         (
             market.config.max_long_size_open_interest,
             market.config.max_long_base_exposure,
@@ -363,12 +370,8 @@ fn preflight(
             market.config.max_short_base_exposure,
         )
     };
-    if math::add(env, side.size_open_interest, open.size) > size_cap
-        || math::add(env, side.base_exposure, exposure.base_added) > base_cap
-    {
-        return Some(FailureReason::ExposureCapExceeded);
-    }
-    None
+    math::add(env, side.size_open_interest, size) > size_cap
+        || math::add(env, side.base_exposure, base) > base_cap
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,10 +426,8 @@ fn execute(
         stored_collateral: 0,
         risk_units: exposure.risk_added,
         borrow_index_snapshot: 0,
-        stored_minimum_borrow_fee: 0,
-        receiver_payer_index_snapshot: 0,
-        lp_payer_index_snapshot: 0,
-        receiver_index_snapshot: 0,
+        funding_paid_snapshot: 0,
+        funding_earned_snapshot: 0,
         opened_at: now,
         pending_mutation_action_id: None,
         take_profit: trigger::attach(
@@ -449,16 +450,11 @@ fn execute(
         position_collateral,
     );
 
-    let was_empty = market.long.size_open_interest == 0 && market.short.size_open_interest == 0;
-    funding::reset_receiver_distribution_remainder(market, is_long);
     {
         let side = market.side_mut(is_long);
         side.size_open_interest = math::add(env, side.size_open_interest, open.size);
         side.base_exposure = math::add(env, side.base_exposure, exposure.base_added);
         side.risk_units = math::add(env, side.risk_units, exposure.risk_added);
-    }
-    if was_empty {
-        funding::cold_start(env, market);
     }
     risk::register_exposure(env, ledger, exposure.risk_added);
     risk::register_position(ledger);
@@ -477,7 +473,7 @@ fn execute(
     );
     storage::save_market(env, &action.market_id, market);
     borrow::refresh_rate(env, ledger, physical_after);
-    borrow::initialize_window(env, ledger, &mut position);
+    borrow::start_window(ledger, &mut position);
     storage::save_position(env, &position);
     storage::remove_pending_action(env, action.action_id);
     storage::save_ledger(env, ledger);

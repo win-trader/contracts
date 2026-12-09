@@ -105,6 +105,13 @@ impl World {
         token_client.admin_mint(&admin, &trader, &10_000_000_000);
         client.recapitalize(&admin, &1_000_000_000_000);
 
+        // Order settlement is keeper-only.
+        config_manager::ConfigManagerClient::new(&env, &config_manager).grant_role(
+            &admin,
+            &Symbol::new(&env, shared::constants::ROLE_KEEPER),
+            &keeper,
+        );
+
         World {
             env,
             pm,

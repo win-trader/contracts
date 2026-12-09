@@ -12,8 +12,7 @@ use crate::{math, storage};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CollectedFees {
     pub receiver_credit: i128,
-    pub receiver_funding_paid: i128,
-    pub lp_funding_paid: i128,
+    pub funding_paid: i128,
     pub borrow_paid: i128,
     pub loss_collected: i128,
     pub unpaid: i128,
@@ -84,7 +83,6 @@ pub fn calculate_opening_fee(env: &Env, added_size: i128, config: &MarketConfig)
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_closing_fee(
     env: &Env,
-    size_removed: i128,
     payable_pnl: i128,
     pending: &funding::PendingFees,
     borrow_due: i128,
@@ -94,15 +92,10 @@ pub fn calculate_closing_fee(
     if payable_pnl <= 0 {
         return 0;
     }
-    let size_component = math::mul_div_ceil(env, size_removed, config.close_size_fee_bps as i128, BPS);
-    let pnl_component = math::mul_div_ceil(env, payable_pnl, config.close_pnl_fee_bps as i128, BPS);
-    let nominal = core::cmp::min(
-        payable_pnl,
-        core::cmp::max(size_component, pnl_component),
-    );
+    // A share of the profit, and nothing on a close that made none.
+    let nominal = math::mul_div_ceil(env, payable_pnl, config.close_pnl_fee_bps as i128, BPS);
     let mut after_senior = math::add(env, payable_pnl, pending.funding_received);
-    after_senior = math::sub(env, after_senior, pending.funding_paid_to_receivers);
-    after_senior = math::sub(env, after_senior, pending.funding_paid_to_lps);
+    after_senior = math::sub(env, after_senior, pending.funding_paid);
     after_senior = math::sub(env, after_senior, borrow_due);
     after_senior = math::sub(env, after_senior, keeper_reward);
     core::cmp::min(nominal, core::cmp::max(after_senior, 0))
@@ -133,60 +126,35 @@ pub fn capitalize(
     let pending = funding::pending_fees(env, ledger, position, market);
     let receiver_credit = pending.funding_received;
 
-    let (receiver_collected, loss_collected, lp_collected, borrow_collected) = {
-        let is_long = position.is_long;
-        credit_received_funding(env, ledger, market, receiver_credit);
-        let side = market.side_mut(is_long);
-        if receiver_credit > 0 {
-            ledger::add_stored_collateral(env, ledger, position, side, receiver_credit);
-        }
-        let receiver_collected = ledger::collect_stored_collateral(
-            env,
-            ledger,
-            position,
-            side,
-            pending.funding_paid_to_receivers,
-        );
-        let loss_collected =
-            ledger::collect_stored_collateral(env, ledger, position, side, negative_pnl);
-        let lp_collected = ledger::collect_stored_collateral(
-            env,
-            ledger,
-            position,
-            side,
-            pending.funding_paid_to_lps,
-        );
-        let borrow_collected =
-            ledger::collect_stored_collateral(env, ledger, position, side, pending.borrow);
-        (
-            receiver_collected,
-            loss_collected,
-            lp_collected,
-            borrow_collected,
-        )
-    };
+    credit_received_funding(env, ledger, market, receiver_credit);
+    let side = market.side_mut(position.is_long);
+    if receiver_credit > 0 {
+        ledger::add_stored_collateral(env, ledger, position, side, receiver_credit);
+    }
+    let funding_collected =
+        ledger::collect_stored_collateral(env, ledger, position, side, pending.funding_paid);
+    let loss_collected =
+        ledger::collect_stored_collateral(env, ledger, position, side, negative_pnl);
+    let borrow_collected =
+        ledger::collect_stored_collateral(env, ledger, position, side, pending.borrow);
 
     distribute_borrow_revenue(env, ledger, market_id, actor, borrow_collected, position.id);
     funding::snapshot_funding_indices(position, market);
 
-    let guaranteed_and_loss = math::add(
+    let owed = math::add(
         env,
-        math::sub(env, pending.funding_paid_to_receivers, receiver_collected),
-        math::sub(env, negative_pnl, loss_collected),
+        math::add(env, pending.funding_paid, negative_pnl),
+        pending.borrow,
     );
-    let unpaid = math::add(
+    let collected = math::add(
         env,
-        math::add(
-            env,
-            guaranteed_and_loss,
-            math::sub(env, pending.funding_paid_to_lps, lp_collected),
-        ),
-        math::sub(env, pending.borrow, borrow_collected),
+        math::add(env, funding_collected, loss_collected),
+        borrow_collected,
     );
+    let unpaid = math::sub(env, owed, collected);
     CollectedFees {
         receiver_credit,
-        receiver_funding_paid: receiver_collected,
-        lp_funding_paid: lp_collected,
+        funding_paid: funding_collected,
         borrow_paid: borrow_collected,
         loss_collected,
         unpaid,

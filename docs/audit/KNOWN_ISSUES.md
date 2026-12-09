@@ -93,36 +93,67 @@ install immediately, by design.
 
 ## Mechanism design
 
-### K-5. Keepers choose when to settle and whom to deleverage (T-09)
+### K-5. The keeper chooses when to settle and whom to deleverage (T-09)
 
-Settlement is permissionless. Whoever settles picks the moment, and so which
-fresh observation fills the order, within its execution window. Decreases
-and closes have no expiry. ADL may close any profitable position on a side
-in ADL or HardCap; no ordering is enforced. The protocol relies on competing
-keepers settling promptly.
+Only a KEEPER settles opens, take-profit, stop-loss and ADL, and decreases
+and closes for the first 300 seconds after they become executable. A trader
+therefore cannot settle their own order and pick the price that fills it;
+the KEEPER holder can, within the order's window, and is trusted not to. ADL
+may close any profitable position on a side in ADL or HardCap; no ordering
+is enforced. Liquidation, expired-order cleanup, index checkpoints and LP
+resolution are open to anyone, so safety does not depend on the keeper.
+Opens, take-profit and stop-loss do: while every keeper is down they do not
+execute (market opens expire and are refunded).
 
-### K-6. A pending decrease or close blocks further mutations until settled (T-10)
+ADL has no fallback caller either. With every keeper down a side in ADL or
+HardCap stays there until one returns; the owner of a position can still
+close it. The role may be held by several accounts, and the deployment grants
+it to a backup keeper on a separate host when one is configured.
 
-A position holds one pending decrease or close at a time, with no cancel and
-no expiry. If settlement returns a non-terminal outcome (`RequiresLiquidation`,
-`NotReady`), the action stays pending until a keeper retries it. Until then
-the owner cannot submit another decrease or close; TP/SL, liquidation and
-ADL still work. The invariant walk reproduces this. Keepers must retry.
+### K-6. A position holds one pending decrease or close (T-10)
 
-### K-7. LP share pricing ignores unrealized trader losses (T-12)
+If no keeper settles it within 300 seconds of becoming executable, anyone
+may settle it and its owner may cancel it (`cancel_mutation`) and submit
+another. Until then the owner cannot submit a second one; TP/SL, liquidation
+and ADL still work.
 
-`vault_nav = cash LP equity − Σ positive side PnL`. Sides with net losses,
-and fees accrued but not yet collected, are not counted. That is conservative
-for withdrawals, but prices deposits below fair value when traders are net
-losing, transferring value from existing LPs to depositors who time their
-requests. The 24h request delay and the deposit NAV gate limit it.
+The open-interest cap is checked when an order is submitted and again when
+it settles, and a pending order reserves nothing. Two orders pending at once
+can each pass the first check and the later one then fails at settlement,
+paying the keeper's failure reward from its escrow.
 
-### K-8. Funding can be pushed by a short-lived large position (T-f)
+A non-keeper settling a decrease or close inside the grace period is refused
+with `Unauthorized`, not returned `NotReady`.
 
-`instant_weight_bps` (default 30%) mixes live skew into the funding integral
-alongside the 12h EMA. A large one-sided position held briefly moves the
-rate for that whole side, limited by fees, `min_position_lifetime` (60s),
-and open-interest caps.
+### K-7. Deposits do not price accrued, uncollected fees (T-12)
+
+Withdrawals use `vault_nav = cash LP equity − Σ positive side PnL`.
+Deposits use `deposit_nav`, which adds each losing side's loss up to the
+collateral backing it, so an unrealized trader loss cannot be bought at a
+discount. Borrow and funding that positions have accrued but not yet paid
+are in neither figure; a depositor gains a share of them when they are
+collected. The request delay limits how well that can be timed.
+
+The loss added to `deposit_nav` is capped per side, not per position: one
+position's loss beyond its own collateral can be counted against another's
+collateral on the same side. That can only raise the deposit price, so it
+costs a depositor and never an existing LP. The exact figure needs a walk
+over every position.
+
+### K-8. Funding follows live skew (T-f)
+
+The side with more open interest pays `max_funding_rate_bps_day × skew²`
+on its size; the other side earns the same rate on its size and LPs keep
+the difference. There is no smoothing: a large position changes the rate at
+once, pays that rate itself while it is open, and leaves no effect after it
+closes. Open-interest caps bound the skew.
+
+Each checkpoint rounds the index step down and carries nothing forward, so a
+checkpoint forgoes less than one index unit, 10⁻¹⁴ of the paying side's
+size. Checkpointing every ledger forgoes under 2 × 10⁻¹⁰ of size per day
+against a maximum rate of 8 × 10⁻³. The funding clock is deliberately not
+held back to recover it: time carried across an open-interest change would be
+charged at a skew that did not exist while it elapsed.
 
 ## Liveness
 
@@ -158,12 +189,12 @@ outside the protocol's control.
 
 ## Engineering constraints
 
-### K-13. PositionManager size headroom is about 3 KB
+### K-13. PositionManager size headroom is about 14 KB
 
-The optimized PositionManager is 128,027 bytes against the network's
-131,072-byte cap (the build fails above it). A fix that adds substantial code
-may need to be offset elsewhere. The fallback is the standalone binaryen
-optimizer, which saved 5.5 KB in testing.
+The optimized PositionManager is about 116.8 KB against the network's
+131,072-byte cap (the build fails above it). Re-measure with the pinned CLI
+(`make optimize && bash scripts/check-sizes.sh`) before relying on the
+figure.
 
 ### K-14. Some views exist only in test builds
 

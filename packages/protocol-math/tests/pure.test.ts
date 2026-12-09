@@ -7,6 +7,8 @@ import {
   borrowIndexDelta,
   borrowRate,
   calcUnrealizedPnl,
+  fundingPerDay,
+  fundingRate,
   liquidationPriceAtOpen,
   liquidationThreshold,
   pendingBorrow,
@@ -94,11 +96,28 @@ describe("borrow mirrors borrow::rate_at and calculate_pending", () => {
     expect(borrowIndexDelta(100n * INDEX_PRECISION, 86_400n)).toBe(INDEX_PRECISION / 100n);
   });
 
-  test("pending borrow rounds up and never undercuts the window minimum", () => {
+  test("pending borrow rounds up", () => {
     const units = riskUnits(usd(1_000n), 1_000n); // 10% of $1,000
     expect(units).toBe(usd(100n));
-    expect(pendingBorrow(units, INDEX_PRECISION / 100n, 0n)).toBe(usd(1n));
-    expect(pendingBorrow(units, 1n, 0n)).toBe(1n);
-    expect(pendingBorrow(units, 1n, usd(2n))).toBe(usd(2n));
+    expect(pendingBorrow(units, INDEX_PRECISION / 100n)).toBe(usd(1n));
+    expect(pendingBorrow(units, 1n)).toBe(1n);
+  });
+});
+
+describe("Funding mirrors funding::payer", () => {
+  const max = 80n; // bps per day
+
+  test("the larger side pays, quadratically in the skew", () => {
+    expect(fundingRate(usd(100n), usd(100n), max)).toBe(0n);
+    expect(fundingRate(usd(100n), 0n, max)).toBe(max * INDEX_PRECISION);
+    expect(fundingRate(0n, usd(100n), max)).toBe(-max * INDEX_PRECISION);
+    // skew 0.5 -> a quarter of the maximum
+    expect(fundingRate(usd(75n), usd(25n), max)).toBe((max * INDEX_PRECISION) / 4n);
+  });
+
+  test("a position pays or earns the same rate per dollar", () => {
+    const rate = fundingRate(usd(75n), usd(25n), max); // 20 bps/day, longs pay
+    expect(fundingPerDay(usd(1_000n), rate, true)).toBe(usd(2n));
+    expect(fundingPerDay(usd(1_000n), rate, false)).toBe(-usd(2n));
   });
 });
