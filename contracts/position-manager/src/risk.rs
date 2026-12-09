@@ -357,13 +357,10 @@ mod tests {
 
     fn latched_side(factor: i128, reference: i128) -> MarketSide {
         MarketSide {
-            size_open_interest: 0,
-            base_exposure: 0,
-            stored_collateral_total: 0,
-            risk_units: 0,
             risk_state: RiskState::HardCap,
             hard_cap_payout_factor: factor,
             hard_cap_reference_pnl: reference,
+            ..MarketSide::new()
         }
     }
 

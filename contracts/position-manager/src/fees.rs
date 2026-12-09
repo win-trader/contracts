@@ -80,6 +80,14 @@ pub fn calculate_opening_fee(env: &Env, added_size: i128, config: &MarketConfig)
     math::mul_div_ceil(env, added_size, config.open_fee_bps as i128, BPS)
 }
 
+/// A share of the profit, and nothing on a close that made none.
+pub fn nominal_closing_fee(env: &Env, payable_pnl: i128, config: &MarketConfig) -> i128 {
+    if payable_pnl <= 0 {
+        return 0;
+    }
+    math::mul_div_ceil(env, payable_pnl, config.close_pnl_fee_bps as i128, BPS)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_closing_fee(
     env: &Env,
@@ -89,11 +97,10 @@ pub fn calculate_closing_fee(
     keeper_reward: i128,
     config: &MarketConfig,
 ) -> i128 {
-    if payable_pnl <= 0 {
+    let nominal = nominal_closing_fee(env, payable_pnl, config);
+    if nominal == 0 {
         return 0;
     }
-    // A share of the profit, and nothing on a close that made none.
-    let nominal = math::mul_div_ceil(env, payable_pnl, config.close_pnl_fee_bps as i128, BPS);
     let mut after_senior = math::add(env, payable_pnl, pending.funding_received);
     after_senior = math::sub(env, after_senior, pending.funding_paid);
     after_senior = math::sub(env, after_senior, borrow_due);

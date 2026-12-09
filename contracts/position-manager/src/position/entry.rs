@@ -471,9 +471,10 @@ fn execute(
         price,
         equity_after,
     );
+    borrow::start_window(ledger, &mut position);
+    funding::attach(env, &position, market);
     storage::save_market(env, &action.market_id, market);
     borrow::refresh_rate(env, ledger, physical_after);
-    borrow::start_window(ledger, &mut position);
     storage::save_position(env, &position);
     storage::remove_pending_action(env, action.action_id);
     storage::save_ledger(env, ledger);

@@ -117,7 +117,7 @@ add-market:
 	@if [ -z "$(SYMBOL)" ]; then echo "usage: make add-market SYMBOL=XLMUSD"; exit 1; fi
 	bash scripts/add-market.sh $(SYMBOL)
 
-# Testnet needs PRICE_FEED_ADDR: the feed is deployed from the oracles repo.
+# Deploys cex-feed unless PRICE_FEED_ADDR names an existing SEP-40 feed.
 deploy-testnet-full: provision-keys-testnet deploy-testnet
 	@echo ""
 	@echo "Testnet on-chain environment ready. Runtime artifact: deployments/testnet.json"

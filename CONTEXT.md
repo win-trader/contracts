@@ -36,12 +36,16 @@ _Avoid_: ingester, consumer.
 
 ### Vault view (`app/packages/frontend`)
 
-**LP-fair basis**:
-The share-pricing the LP view uses — `free_liquidity + reserved_usdc` — chosen
-*instead of* the contract's `total_assets` so that every LP's stake sums to the
-claimable pool; deliberately diverges from on-chain `convert_to_assets`, which
-carries non-LP claims (unclaimed dev/staker fees + open-trader-PnL liability).
-_Avoid_: NAV (unqualified), total_assets basis.
+**Marked vault NAV**:
+The value of all LP shares as the contract computes it
+(`AccountingSnapshot.vault_nav`, spec §2.3): cash LP equity, less the profit
+owed to traders, plus the losses and accrued fees traders owe up to their
+collateral. It is the only basis for the share price, for deposits and
+withdrawals alike, and the LP view shows it as the contract reports it. The
+read-only `accounting_snapshot` uses stored indices, so between checkpoints
+it trails the figure a settlement computes by the fees accrued since.
+_Avoid_: NAV (unqualified), LP-fair basis (the view's earlier own derivation,
+`free_liquidity + reserved_usdc`), total_assets.
 
 ### Keeping (`offchain/packages/keeper`)
 

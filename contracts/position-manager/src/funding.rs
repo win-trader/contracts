@@ -1,6 +1,6 @@
 use soroban_sdk::{panic_with_error, Address, Env, Symbol};
 
-use shared::constants::{BPS, SECONDS_PER_DAY};
+use shared::constants::{BPS, INDEX_PRECISION, SECONDS_PER_DAY};
 use shared::{Market, PayerSide, Position};
 
 use crate::errors::PositionManagerError;
@@ -84,6 +84,14 @@ pub fn refresh_display(env: &Env, ledger: &mut Ledger, market: &mut Market) {
     let (side, rate) = payer(env, market);
     market.current_payer_side = side;
     market.current_payer_rate = rate;
+    // A side with no positions has nothing in its sums. Written, not
+    // asserted: a defect here must never block a close.
+    for side in [&mut market.long, &mut market.short] {
+        if side.size_open_interest == 0 {
+            side.funding_snapshot_sum = 0;
+            side.borrow_snapshot_sum = 0;
+        }
+    }
     if market.long.size_open_interest == 0 && market.short.size_open_interest == 0 {
         let owed = market.pending_receiver_funding;
         if owed > 0 {
@@ -125,6 +133,41 @@ pub fn index_delta(env: &Env, current: i128, snapshot: i128) -> i128 {
         panic_with_error!(env, PositionManagerError::InvariantViolation);
     }
     delta
+}
+
+/// Take a position's terms out of its side's snapshot sums. Call before a
+/// settlement changes its size, risk units or snapshots (spec §6.13.1).
+pub fn detach(env: &Env, position: &Position, market: &mut Market) {
+    move_snapshot_terms(env, position, market, -1);
+}
+
+/// Put a position's terms into its side's snapshot sums, once its size, risk
+/// units and snapshots are final.
+pub fn attach(env: &Env, position: &Position, market: &mut Market) {
+    move_snapshot_terms(env, position, market, 1);
+}
+
+fn move_snapshot_terms(env: &Env, position: &Position, market: &mut Market, sign: i128) {
+    let funding = math::mul(env, position.size, position.funding_paid_snapshot);
+    let borrow = math::mul(env, position.risk_units, position.borrow_index_snapshot);
+    let side = market.side_mut(position.is_long);
+    side.funding_snapshot_sum = math::add(env, side.funding_snapshot_sum, sign * funding);
+    side.borrow_snapshot_sum = math::add(env, side.borrow_snapshot_sum, sign * borrow);
+}
+
+/// (funding, borrow) the side's positions have accrued and not yet paid,
+/// from its totals and snapshot sums.
+pub fn side_dues(env: &Env, ledger: &Ledger, market: &Market, is_long: bool) -> (i128, i128) {
+    let side = market.side(is_long);
+    let (pays, _) = indices(is_long, market);
+    let accrued = |total: i128, index: i128, snapshot_sum: i128| {
+        core::cmp::max(math::sub(env, math::mul(env, total, index), snapshot_sum), 0)
+            / INDEX_PRECISION
+    };
+    (
+        accrued(side.size_open_interest, pays, side.funding_snapshot_sum),
+        accrued(side.risk_units, ledger.borrow_index, side.borrow_snapshot_sum),
+    )
 }
 
 pub fn snapshot_funding_indices(position: &mut Position, market: &Market) {

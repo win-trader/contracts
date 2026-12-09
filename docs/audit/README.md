@@ -82,11 +82,15 @@ The network caps contract size at 131,072 bytes; the build fails above it.
 
 ## Tests
 
-192 tests (`cargo test --workspace`), including:
+199 tests (`cargo test --workspace`), including:
 
 - `position-manager/tests/spec_*.rs`: suites derived from the specification;
 - `tests/invariants.rs`: a seeded random walk over every protocol path that
-  reconciles cash, claims, aggregates and router escrow after every step;
+  reconciles cash, claims, aggregates and router escrow after every step, and
+  holds the LP share price to its stated bounds against a position-by-position
+  valuation;
+- `tests/lp_share_price.rs`: the share-price rule, its bounded errors, and
+  the attacks a one-sided price allowed;
 - `tests/threat_model.rs`, `tests/governor.rs`, `tests/review_findings.rs`:
   a regression test for every fixed finding;
 - `cex-feed/tests/feed.rs` and `position-manager/tests/cex_feed.rs`: the

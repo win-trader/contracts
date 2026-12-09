@@ -26,15 +26,23 @@ them published yet. `app` is not ported.
   without `min_borrow_fee_seconds` and `funding_half_life_seconds`;
   `MarketConfig` without `close_size_fee_bps` and `instant_weight_bps`;
   `markets` carries `long_pays_index` and `short_pays_index`; `trades` has one
-  `funding_paid`; `vault_state` gained `deposit_nav`. Migration 0031 drops the
+  `funding_paid`. `vault_state.vault_nav` is now the one figure that prices
+  deposits and withdrawals (spec §2.3). Migration 0031 drops the
   old columns, so an app built on @win-trader/data 0.19 fails against it.
 - App (not done): funding shown to a trader is `fundingRate`/`fundingPerDay`
   from `@win-trader/protocol-math` (the larger side pays, the smaller earns
   the same rate); the closing fee is `close_pnl_fee_bps` of profit and nothing
   on a loss; a withdrawal needs the resolve reward in USDC; a new
   `cancel_mutation(position_id)` for an exit unsettled after 300 s; order
-  creation can now revert with `ExposureCapExceeded` (34); deposits are priced
-  on `deposit_nav`.
+  creation can now revert with `ExposureCapExceeded` (34); the share price for
+  deposits and withdrawals alike is `vault_nav / share supply` from the
+  contract, which counts trader losses and accrued fees, so the app must not
+  derive its own. The polled `accounting_snapshot` uses stored indices and
+  trails the settlement figure by the fees accrued since each market's last
+  checkpoint; `vault_nav` on `DepositSettled` and `WithdrawalSettled` is the
+  settlement figure. A deposit, like a withdrawal, now resolves as `Failed`
+  (refunded, less the resolve reward) while any side is in `ADL` or
+  `HardCap`.
 
 ## Contracts and registry keys
 

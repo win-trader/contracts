@@ -247,7 +247,9 @@ impl VaultInterface for VaultContract {
             mul_div_floor(&env, s.vault_nav, BPS, s.cash_lp_equity)
                 >= storage::lp_config(&env).min_deposit_nav_factor_bps as i128
         };
-        if vault_is_short(&s) || !eligible {
+        // In ADL or HardCap what LPs owe a side depends on the order its
+        // positions settle, so no LP request is priced there (spec §2.3.2).
+        if vault_is_short(&s) || s.deleveraging_side_count > 0 || !eligible {
             return failed();
         }
 
@@ -255,7 +257,7 @@ impl VaultInterface for VaultContract {
             &env,
             assets,
             supply + SHARE_OFFSET,
-            s.deposit_nav + NAV_OFFSET,
+            s.vault_nav + NAV_OFFSET,
         );
         if shares <= 0 {
             return failed();

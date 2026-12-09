@@ -125,20 +125,46 @@ paying the keeper's failure reward from its escrow.
 A non-keeper settling a decrease or close inside the grace period is refused
 with `Unauthorized`, not returned `NotReady`.
 
-### K-7. Deposits do not price accrued, uncollected fees (T-12)
+### K-7. LP shares are priced from side totals (T-12)
 
-Withdrawals use `vault_nav = cash LP equity − Σ positive side PnL`.
-Deposits use `deposit_nav`, which adds each losing side's loss up to the
-collateral backing it, so an unrealized trader loss cannot be bought at a
-discount. Borrow and funding that positions have accrued but not yet paid
-are in neither figure; a depositor gains a share of them when they are
-collected. The request delay limits how well that can be timed.
+One figure, `vault_nav`, prices deposits and withdrawals (spec §2.3): cash
+LP equity, less the profit settlement would pay traders, plus each side's
+loss and accrued funding and borrow up to the collateral behind them, plus
+the LP share of the closing fee on profit. Settling a solvent position does
+not move it (spec §9.17). Side totals equal a position-by-position valuation
+except in four cases:
 
-The loss added to `deposit_nav` is capped per side, not per position: one
-position's loss beyond its own collateral can be counted against another's
-collateral on the same side. That can only raise the deposit price, so it
-costs a depositor and never an existing LP. The exact figure needs a walk
-over every position.
+- **A position past bankruptcy.** The cap is per side, so one position's
+  loss beyond its own collateral is counted against another's collateral.
+  The price is too high by that shortfall until the position is liquidated,
+  and a withdrawal settled in that window is overpaid at the expense of the
+  LPs who stay. It needs the price to cross the whole maintenance buffer with
+  the liquidation, open to anyone and rewarded, not taken.
+- **A side holding winners and losers.** The closing fee is counted on the
+  side's net profit, so the price is too low by at most the LP share of
+  `close_pnl_fee_bps` on the smaller of the two amounts.
+- **A closing fee that is not charged.** Liquidation and ADL waive it and a
+  thin profit caps it. The price includes the LP share of that fee and drops
+  by it when such a close happens. No LP request settles while a side is in
+  ADL or HardCap.
+- **The hard cap.** The cap is decided on a side's net profit and then pays
+  every winner one stored factor, so what LPs owe a capped side depends on
+  the order its positions settle and no single figure is right across the
+  latch. When a loser leaves a side whose winners alone exceed the cap, the
+  cap latches and the price rises by the winners' haircut, at most their
+  profit less the cap; a deposit settled just before takes a share of that.
+  Inside HardCap the price is too low by `(1 − factor)` of the side's
+  losses, and it falls by `(1 − factor)` of the open profit when the side
+  leaves the state. No LP request, deposit or withdrawal, settles while a
+  side is in ADL or HardCap, so those two errors price nothing and the latch
+  jump is what remains. The state needs a side's profit past 6% of LP
+  equity, which at soft-launch size is a 20–40% move on a full side.
+
+Earlier revisions counted trader profit only, on the argument that a price
+which cannot overstate is safe. It is not: the understatement could be
+created for free with an equal long and short and collected by depositing,
+or by staying while another LP withdrew. Spec §2.3.3 records the rejected
+rules.
 
 ### K-8. Funding follows live skew (T-f)
 
@@ -189,9 +215,9 @@ outside the protocol's control.
 
 ## Engineering constraints
 
-### K-13. PositionManager size headroom is about 14 KB
+### K-13. PositionManager size headroom is about 12.8 KB
 
-The optimized PositionManager is about 116.8 KB against the network's
+The optimized PositionManager is 118,244 bytes against the network's
 131,072-byte cap (the build fails above it). Re-measure with the pinned CLI
 (`make optimize && bash scripts/check-sizes.sh`) before relying on the
 figure.

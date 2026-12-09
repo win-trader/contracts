@@ -15,8 +15,9 @@
 >   into test builds. Previews come from `@win-trader/protocol-math`, and the
 >   totals are in `accounting_snapshot` and the event stream.
 >
-> - **Oracle:** the feed is a third-party SEP-40 provider, read as
->   `lastprice(Asset::Other(market))`, with its decimals rescaled to 7.
+> - **Oracle:** the feed is the protocol's own SEP-40 contract (`cex-feed`, a
+>   median of exchange publishers), read as `lastprice(Asset::Other(market))`,
+>   with its decimals rescaled to 7.
 >
 > The security review of these changes is in `THREAT_MODEL.md`.
 
@@ -160,6 +161,7 @@
   - [9.14 Single settlement and keeper payment](#914-single-settlement-and-keeper-payment)
   - [9.15 Rounding direction](#915-rounding-direction)
   - [9.16 Atomic reversion](#916-atomic-reversion)
+  - [9.17 Settlement does not move the share price](#917-settlement-does-not-move-the-share-price)
 - [10. Configuration reference](#10-configuration-reference)
   - [10.1 Global parameters](#101-global-parameters)
   - [10.2 Per-market parameters](#102-per-market-parameters)
@@ -572,61 +574,165 @@ LPs own the residual cash after every explicit non-LP claim has been removed:
 cash_lp_equity = max(physical_cash - non_lp_claims, 0)
 ```
 
-Cash LP equity is not the same as marked vault value. Open trader PnL must also
-be recognized when valuing LP shares. For withdrawals, and for every gate
-that asks whether the vault is healthy, it is recognized in one direction
-only:
+Cash LP equity is not what an LP share is worth. Open positions hold value
+that moves to or from LPs when they settle: profit the vault owes, and loss,
+funding and borrow that traders owe. The marked value counts all of it, at
+what a settlement at the current price would move, and one figure prices both
+deposits and withdrawals:
 
 ```text
-recognized_side_pnl = max(raw_side_pnl, 0)
+marked_vault_nav = max(cash_lp_equity + sum(side_value), 0)
+```
 
-marked_vault_nav = max(
-    cash_lp_equity - sum(recognized_side_pnl),
-    0
+`side_value` is derived for each side of every market with open exposure,
+from stored aggregates and the current price, never from a walk over
+positions (§4.1):
+
+```text
+profit      = max(payable_pnl(raw_side_pnl), 0)     # §2.8: after the hard-cap factor
+loss        = max(-raw_side_pnl, 0)
+
+funding_due = floor(
+    (size_open_interest * own_side_pays_index - funding_snapshot_sum)
+    / INDEX_PRECISION
 )
+borrow_due  = floor(
+    (risk_units * borrow_index - borrow_snapshot_sum)
+    / INDEX_PRECISION
+)
+
+# §3.8 collects funding, then loss, then borrow, from the side's collateral
+# and the profit credited to it.
+collectible      = min(
+    funding_due + loss + borrow_due,
+    stored_collateral_total + profit
+)
+borrow_collected = min(borrow_due, max(collectible - funding_due - loss, 0))
+protocol_borrow  = borrow_collected
+    - floor(borrow_collected * borrow_lp_revenue_share_bps / BPS)
+
+# §3.2's nominal closing fee on the side's net profit.
+lp_closing_fee   = floor(
+    ceil(profit * close_pnl_fee_bps / BPS)
+    * fee_lp_revenue_share_bps / BPS
+)
+
+side_value = collectible - protocol_borrow + lp_closing_fee - profit
 ```
 
-Positive trader PnL reduces LP value because it is a liability the vault will
-have to pay. Unrealized trader *loss* is not recognized at all. It raises LP
-value only when it is actually collected, at which point it is already in
-`cash_lp_equity` and needs no separate recognition. Uncollected future borrow
-and funding are excluded for the same reason.
+`funding_snapshot_sum` and `borrow_snapshot_sum` are side aggregates (§5.4):
+the sum over the side's positions of `size × funding_paid_snapshot` and of
+`risk_units × borrow_index_snapshot`. The side total times the current index,
+less that sum, is exactly the funding and borrow its positions have accrued
+and not yet paid (§4.4). A negative difference, which only a defect in a sum
+could produce, counts as zero (§6.13.1). Funding owed *to* a side needs no
+term: it became an explicit non-LP claim when it accrued (§3.4) and is already
+outside `cash_lp_equity`.
 
-Recognizing nothing is the conservative rule for value leaving the vault: an
-LP cannot withdraw against unrealized trader losses that may never be
-collected, so there is no advantage in leaving while traders are underwater.
+Each side figure is below the sum of its positions' rounded amounts by less
+than one unit per position (§4.4). The share conversions of §7.17 floor
+against the LP who moves, in both directions.
 
-For value entering the vault the conservative direction is the opposite one.
-A deposit priced at `marked_vault_nav` while traders are losing buys shares
-below their worth, and takes part of the uncollected loss from existing LPs
-when it is realized. A trader can manufacture that loss without risk by
-holding an equal long and short through a price move. Deposits are therefore
-priced against a second quantity that counts each losing side's loss up to
-the collateral standing behind that side:
+#### 2.3.1 Why one price, counting both directions
 
-```text
-collectible_side_loss = min(floor(max(-raw_side_pnl, 0)), side.stored_collateral_total)
+Every LP deposit and withdrawal is a trade between the LP who moves and the
+LPs who stay. If the price is below what a share is worth, a depositor takes
+value from those who stay and a withdrawer leaves value behind for them. If
+it is above, the reverse. **No direction of error is conservative.** An
+understated price is exploited from one side of that trade and an overstated
+one from the other, so a pricing rule is judged by two things only: how large
+its error can be, and what it costs someone to create that error.
 
-deposit_nav = marked_vault_nav + sum(collectible_side_loss)
-```
+Counting everything a settlement would move makes the price continuous across
+settlement. Closing, decreasing or liquidating a solvent position moves value
+between labels the price had already counted, so the share price does not
+change (§9.17). A price that does not move when a position settles gives
+nothing to an LP request timed around one, whoever chooses the timing. §2.3.2
+lists every case in which side totals fall short of that.
 
-The sum runs over both sides of every market with open exposure.
-`deposit_nav` is an upper estimate. Capping an aggregate side loss by the
-side's aggregate collateral treats every position's collateral as available
-to cover every other position's loss, which is not true position by
-position: a side holding one healthy position with `$100` of collateral and
-one failing position with `$10` of collateral against a `$500` loss counts
-`$110` when only `$10` can be collected. The exact amount is
-`min(loss_i, collateral_i)` per position, which moves continuously with
-price and cannot be a stored aggregate within the cost model of §4.1. The
-error is always in the direction of charging the depositor more, never of
-diluting existing LPs, and that is why this estimate is used for deposits and
-for nothing else.
+#### 2.3.2 What side aggregates cannot see
 
-Two consequences follow. A withdrawal is priced as though no unrealized
-trader loss will be collected, and a deposit as though every loss a side's
-collateral could cover will be. Between the two prices there is nothing to
-capture by timing a request around a trader drawdown.
+The exact value is a sum over positions of
+`min(dues_i + loss_i, collateral_i + profit_i) − profit_i` and the fee terms.
+Side totals give the same number except in the four cases below. Each is
+bounded, and none can be produced at will without cost.
+
+1. **A position past bankruptcy.** Capping a side's summed dues by its summed
+   collateral treats every position's collateral as available to cover every
+   other position's loss. A side holding one healthy position with `$100` of
+   collateral and one failing position with `$10` of collateral against a
+   `$500` loss counts `$110` when only `$10` can be collected. The marked
+   value is then too high by the failing position's shortfall, and falls by
+   it when the position is liquidated. Where a whole side is past bankruptcy
+   there is no neighbour to borrow from and the side figure is exact, except
+   that it leaves out funding owed *to* those positions, which a settlement
+   credits to them before it collects: too low by at most that amount. This needs a position whose
+   loss and dues exceed its own collateral, and a position becomes
+   liquidatable when its effective collateral reaches the maintenance
+   requirement (§6.15), long before that. The error therefore exists only
+   while the price has crossed the whole maintenance buffer and a liquidation
+   that any account may perform, for a reward, has not been performed. Whoever
+   holds such a position has already lost its entire collateral.
+2. **A side holding both winners and losers.** The closing fee is charged on
+   each winning position's profit, and the side total sees only the net. The
+   marked value is too low by at most
+   `close_pnl_fee_bps × fee_lp_revenue_share_bps × min(winners' profit, losers' loss)`
+   on that side.
+3. **A closing fee that is not charged.** Liquidation and ADL charge none,
+   and §3.2 caps it per position at what the senior items leave. The
+   marked value includes the LP share of a fee that such a close then does
+   not collect, and falls by that amount when it happens. No LP request
+   settles while a side is in `ADL` or `HardCap` (§7.17), which is when
+   forced deleveraging runs.
+4. **The hard cap.** §2.8 decides the hard cap on a side's net profit and,
+   once it latches, pays every winner its profit times one stored factor.
+   Side totals hold the net, not the winners' and losers' amounts behind it,
+   so the marked value is wrong at both edges of that state and inside it:
+   - *Entering.* While a side's losers hold its net profit under the cap, its
+     winners are counted in full. When a loser leaves the side, by close or
+     liquidation, the cap can latch, and LPs then owe the winners less. The
+     marked value rises by `winners' profit × (1 − factor)`, which is at most
+     the winners' profit less the cap.
+   - *Inside.* The factor is applied to the net, so the losses the net has
+     absorbed are reduced with it. The marked value is too low by
+     `(1 − factor) × losers' loss` on that side.
+   - *Leaving.* When the side's profit falls back under the cap, or LP
+     equity rises above it, the factor returns to one and the marked value
+     falls by `(1 − factor) ×` the profit still open on the side.
+
+   This is the hard cap's own discontinuity and not an approximation of it:
+   what LPs owe a capped side depends on the order in which its positions
+   settle, so no single figure is right across the latch. It cannot be
+   produced at will. A side reaches it only when its profit passes
+   `hard_cap_pnl_factor_bps` of cash LP equity, a side stops taking new
+   exposure at `ADL` before that, and the entering case needs other traders'
+   winners opened below the entry price of a loser that is still open.
+   No LP request, deposit or withdrawal, settles while any side is in `ADL`
+   or `HardCap` (§7.17), so the inside and leaving errors price nothing. What
+   remains is the entering case: a request settled before the latch.
+
+The marked value counts a side's profit in full even where it exceeds cash LP
+equity, although §3.9 pays no more than that equity. A side's profit reaches
+the hard cap long before, where no LP request settles, and a deposit is
+also refused once the marked value falls below `min_deposit_nav_factor_bps`
+of cash LP equity (§7.17).
+
+#### 2.3.3 Rules considered and rejected
+
+| Rule | Error | What creating it costs |
+|---|---|---|
+| Count trader profit only; ignore unrealized loss | Too low by every losing side's loss | Nothing. An equal long and short held through a price move produces it without risk. A depositor then buys shares below their worth, and a withdrawer is redeemed below theirs, for the benefit of whoever stays. |
+| Count the loss for deposits and ignore it for withdrawals | The same, on withdrawals | The same. The LP who stays collects from the LP who leaves. |
+| Leave accrued borrow and funding out until collected | Too low by everything accrued | Nothing. The payer decides when its fees are collected, and deposits just before. |
+| **This section's rule** | Too high by the shortfall of an unliquidated bankrupt position; too low by the fee terms of §2.3.2; discontinuous at the hard cap | The whole collateral of the bankrupt position, and a failed liquidation; for the hard cap, a side whose profit has already passed it |
+
+The first rule was adopted once on the argument that a price which cannot
+overstate is safe, and the third on the argument that a receivable should not
+be counted before it is collected. Both arguments consider one side of the
+trade between LPs and neither survives §2.3.1: each replaced an error that
+needs a failed liquidation with one that needs nothing.
+
+#### 2.3.4 Free LP capital
 
 A third quantity, free LP capital, measures cash that is not locked as risk
 backing:
@@ -641,6 +747,13 @@ free_lp_capital = max(cash_lp_equity - required_risk_backing, 0)
 
 Risk backing restricts withdrawals but remains LP property. It is not deducted
 from marked vault NAV.
+
+Free capital, utilization (§2.10) and the risk states (§6.16) are measured on
+cash LP equity, never on marked NAV. They answer whether cash may leave the
+vault and whether a profit can be paid, and an unrealized trader loss or an
+uncollected fee can do neither. Marked NAV can exceed cash LP equity while
+traders are net losing; a withdrawal is then priced on the higher figure and
+limited by the lower one (§7.17).
 
 ### 2.4 Position collateral
 
@@ -896,6 +1009,9 @@ whole unit, which is rounding in the trader's favour.
 
 Any negative index delta obtained by subtracting a stored snapshot from a
 monotonic index is an invariant violation. A floor or cap must never hide it.
+The side figures of §4.4 are the one exception: they value LP shares and
+collect nothing, and they count a negative difference as zero so that a defect
+in a snapshot sum cannot block an LP settlement (§6.13.1).
 
 ### 2.12 Stored and derived values
 
@@ -910,7 +1026,7 @@ of truth:
 - physical cash;
 - total non-LP claims;
 - cash LP equity and vault shortfall;
-- marked vault NAV, deposit NAV, and LP share price;
+- marked vault NAV and LP share price;
 - required risk backing and free LP capital;
 - utilization and the next borrow rate;
 - raw and payable PnL;
@@ -1488,6 +1604,12 @@ rather than additional cash debt. An uncollectible
 closing fee is waived by definition. Protocol claims are created
 only from fees actually collected.
 
+Borrow and funding that a side's collateral can still pay are counted in the
+LP share price as they accrue (§2.3). That is a valuation of what settlement
+would move, capped by the collateral behind it, and not a revenue record:
+nothing is distributed, and no protocol claim exists, until the amount is
+collected.
+
 This backstop does not let an ordinary action bypass liquidation. Once a
 position is liquidatable, voluntary decrease, close, TP, and SL
 settlement yield to the forced liquidation path. The LP backstop exists for
@@ -1697,6 +1819,35 @@ The index deltas are checked before any rounding or cap is applied. A
 negative delta means an index decreased or a snapshot was corrupted and is
 always an invariant violation.
 
+Each side also stores the sum of its positions' snapshot terms:
+
+```text
+side.funding_snapshot_sum = sum(position_size       * funding_paid_snapshot)
+side.borrow_snapshot_sum  = sum(position_risk_units * borrow_index_snapshot)
+```
+
+They make the side's accrued, uncollected dues a difference of two products,
+with no walk over positions and nothing written when an index advances:
+
+```text
+side_funding_due = floor(
+    (side.size_open_interest * own_side_pays_index - side.funding_snapshot_sum)
+    / INDEX_PRECISION
+)
+side_borrow_due = floor(
+    (side.risk_units * borrow_index - side.borrow_snapshot_sum)
+    / INDEX_PRECISION
+)
+```
+
+The products are exact integers, so each sum equals its positions' terms
+exactly (§9.7), and the side figure is below the sum of the positions'
+rounded-up pending amounts by less than one unit per position. A negative
+difference counts as zero (§2.11). §2.3 uses these figures to value LP shares.
+A position's terms leave the sums before a settlement changes its size, risk
+units or snapshots, and return afterwards
+with the new values if the position survives (§6.13).
+
 The snapshot is an index, not a rounded monetary value, and that is
 load-bearing. Storing `floor(size * index)` at the boundary and computing a
 credit as `floor(size * index_now) - floor(size * index_then)` would let a
@@ -1785,9 +1936,10 @@ interest that stood for the whole interval it accrues.
 
 An action touching one market checkpoints only that market. An LP action that
 calculates marked vault NAV checkpoints the global index and every active
-market from one synchronized price snapshot, because receiver liabilities and
-unrealized PnL from every market affect LP value. The active-market set must
-remain governance-bounded so this operation has a predictable maximum cost.
+market from one synchronized price snapshot, because receiver liabilities,
+accrued dues and unrealized PnL from every market affect LP value. The
+active-market set must remain governance-bounded so this operation has a
+predictable maximum cost.
 
 Changing a parameter also respects the boundary. Accrual affected by that
 parameter is checkpointed under the old value first; the new value applies only
@@ -2089,6 +2241,8 @@ Each market has a long side and a short side. Each side stores:
 | `base_exposure` | Base units | Sum of position base exposure on the side |
 | `stored_collateral_total` | Cash | Sum of stored collateral owned by positions on the side |
 | `risk_units` | Risk units | Sum of position risk units on the side |
+| `funding_snapshot_sum` | Notional × index | Sum of `size × funding_paid_snapshot` over positions on the side (§4.4) |
+| `borrow_snapshot_sum` | Risk units × index | Sum of `risk_units × borrow_index_snapshot` over positions on the side (§4.4) |
 | `risk_state` | Enum | One of `Normal`, `Warning`, `ADL`, or `HardCap` |
 | `hard_cap_payout_factor` | Index | `INDEX_PRECISION` unless the side is latched in `HardCap`; snapshotted on entry and on each band re-latch (§6.5, §6.16) |
 | `hard_cap_reference_pnl` | Cash | Side positive PnL the current payout factor was measured against; `0` unless latched in `HardCap` |
@@ -2467,10 +2621,10 @@ The following values must be recalculated from authoritative state:
 | Derived value | Authoritative inputs |
 |---|---|
 | Physical cash | Vault collateral-token balance |
-| Non-LP claims | Six global claim totals |
+| Non-LP claims | Five global claim totals |
 | Cash LP equity and shortfall | Physical cash and non-LP claims |
-| Marked vault NAV and deposit NAV | Cash LP equity, market-side aggregates, and synchronized prices |
-| LP share price | Deposit NAV (minting) or marked NAV (redeeming), and actual share-token supply |
+| Marked vault NAV | Cash LP equity, market-side aggregates, the cumulative indices, and synchronized prices |
+| LP share price | Marked vault NAV and actual share-token supply, for minting and redeeming alike |
 | Required risk backing and free LP capital | Total risk units, cash LP equity, and capacity limit |
 | Utilization | Total risk units and cash LP equity |
 | Next borrow rate | Utilization and global curve parameters |
@@ -3509,6 +3663,34 @@ it never performs proportional rounding. After every mutation, enforce global
 capacity and the market side's size and base caps where the action adds risk,
 and refresh the funding display from the resulting open interest (§6.2).
 
+#### 6.13.1 Fee snapshot sums
+
+A side's `funding_snapshot_sum` and `borrow_snapshot_sum` (§4.4) follow its
+positions through two operations and nothing else:
+
+```text
+function detach_fee_snapshots(position, side):
+    side.funding_snapshot_sum -= position.size       * position.funding_paid_snapshot
+    side.borrow_snapshot_sum  -= position.risk_units * position.borrow_index_snapshot
+
+function attach_fee_snapshots(position, side):
+    side.funding_snapshot_sum += position.size       * position.funding_paid_snapshot
+    side.borrow_snapshot_sum  += position.risk_units * position.borrow_index_snapshot
+```
+
+Every settlement of a position detaches it first, before its pending amounts
+are collected or its size, risk units or snapshots change, and attaches it
+last, with its new values, if it survives. A new position is attached once
+its snapshots are taken. A position that closes is never re-attached. Apart
+from the reset below, these are the only writers of the sums, and they run in
+the open path and the one settlement path (§6.13), which are also the only
+places a position's size, risk units or snapshots are written.
+
+A side with no open interest has no positions and both sums are zero. The
+implementation writes zero there rather than asserting it, so that a defect
+in this bookkeeping could misprice a share until the side next empties but
+could never block a close.
+
 ### 6.14 Refresh utilization and the borrow rate
 
 ```text
@@ -3755,7 +3937,9 @@ function release_market_receiver_residue(market, ledger):
     # receiver owner and becomes LP residual equity.
 ```
 
-Cumulative indices and the checkpoint timestamp remain unchanged.
+Cumulative indices and the checkpoint timestamp remain unchanged. A side
+whose open interest is zero has its fee snapshot sums written to zero at the
+same point (§6.13.1).
 
 When no position remains anywhere:
 
@@ -4880,13 +5064,10 @@ window in which to act is wide.
 Successful deposit settlement uses the pre-deposit state:
 
 ```text
-resolve_reward = min(
-    keeper_lp_resolve_reward,
-    request.escrowed_amount
-)
+resolve_reward = request.reward        # fixed at creation; below the escrow
 deposit_assets = request.escrowed_amount - resolve_reward
 
-conversion_assets = deposit_nav + 1               # §2.3
+conversion_assets = marked_vault_nav + 1          # §2.3
 conversion_shares = share_supply + SHARE_SCALE
 
 shares_to_mint = mul_div_floor(
@@ -4895,7 +5076,10 @@ shares_to_mint = mul_div_floor(
     conversion_assets
 )
 
-if not deposit_eligible or shares_to_mint == 0:
+if vault_shortfall > 0
+   or any active market side is in ADL or HardCap
+   or not deposit_eligible
+   or shares_to_mint == 0:
     fail_lp_request(request, executor, reason)
 
 transfer resolve_reward from escrow to the executor
@@ -4909,10 +5093,10 @@ The reward is deducted before conversion, so the depositor mints shares for
 the assets that actually reach the vault and no share is minted against value
 paid to the executor.
 
-The conversion uses `deposit_nav`, which counts the collectible loss of every
-losing side, rather than `marked_vault_nav`, which counts none of it. A
-deposit made while traders are losing therefore does not buy a share of a
-loss that existing LPs are about to collect (§2.3).
+The conversion uses the same `marked_vault_nav` a withdrawal does. It counts
+each losing side's loss and every side's accrued borrow and funding, up to
+the collateral behind them, so a deposit does not buy a share of value that
+existing LPs have already earned and are about to collect (§2.3).
 
 `deposit_eligible` is the rule `min_deposit_nav_factor_bps` exists for, and it
 is a guard on the conversion arithmetic rather than a judgement about market
@@ -4929,25 +5113,25 @@ else:
             >= cash_lp_equity * min_deposit_nav_factor_bps
 ```
 
-The gate reads `marked_vault_nav`, not `deposit_nav`. Minting divides by a
-quantity that is at least `marked_vault_nav + 1`. As NAV falls toward zero with
+Minting divides by `marked_vault_nav + 1`. As NAV falls toward zero with
 shares still outstanding, that denominator collapses and a deposit of any size
 mints an unbounded number of shares, diluting every existing holder to
 nothing. The virtual offsets `+1` and `+ SHARE_SCALE` keep the arithmetic
-defined, not fair. At the initial `1,000`, deposits stop once recognized trader
-profit reaches nine tenths of cash LP equity, which is the regime where the
-conversion actually degenerates.
+defined, not fair. At the initial `1,000`, deposits stop once what traders are
+owed, net of what they owe, reaches nine tenths of cash LP equity, which is the
+regime where the conversion actually degenerates.
 
 The gate is set close to that regime on purpose, because every basis point of
 extra conservatism here is paid for in the worst possible state. A deposit adds
 LP equity and therefore lowers every side's PnL factor — the direction the
 vault wants in exactly the conditions that make this gate bind. A value like
-`8,000` would stop deposits once recognized profit reached a fifth of cash
-equity, which four sides sitting at `4.9%` reach while every one of them is
+`8,000` would stop deposits once the net amount owed to traders reached a
+fifth of cash equity, which four winning sides sitting at `4.9%` approach
+while every one of them is
 merely in `Warning` and nothing is restricted: the vault would refuse rescue
 capital in a state it is not even treating as an emergency, for an arithmetic
 margin it does not need. The depositor is already protected without the gate,
-because marked NAV deducts recognized trader profit before conversion, so
+because marked NAV deducts trader profit before conversion, so
 depositing into a vault under stress is priced rather than subsidized. The gate
 exists to keep the denominator away from zero, and nothing more.
 
@@ -4981,6 +5165,12 @@ mark request Settled and advance FIFO pointer
 refresh global borrow rate
 ```
 
+The payout is priced on marked NAV and limited by cash. Marked NAV counts
+value still held as trader collateral (§2.3), so it can exceed cash LP equity
+while traders are net losing; every bound in the check above is on cash, and a
+withdrawal that would take more than free LP capital fails rather than being
+paid in part.
+
 The owner receives every asset the withdrawal releases. The reward was
 prepaid, is paid before the vault is called, and never comes from the vault
 or from LP equity. A withdrawal that would burn the entire share supply
@@ -5005,15 +5195,24 @@ every trader on it — to the benefit of the LPs who stayed. `Warning` does not 
 does not block new exposure (§6.16.1): it is a latch that makes recovery
 sticky, not a stop.
 
-A deposit is not gated on side risk state at all. It adds LP equity and
-therefore lowers every side's factor, which is the direction the vault wants.
+A deposit is refused in the same two states, for a different reason. It adds
+LP equity, which lowers every side's factor, and on that argument an earlier
+revision did not gate it. But in `HardCap` what LPs owe a side depends on the
+order its positions settle, so the share price can be wrong by several percent
+of the pool in either direction, and a deposit large enough to lift the side
+out of `HardCap` restores the winners' full payout at its own expense (§2.3.2
+case 4). In `ADL` the marked value includes a closing fee that forced
+deleveraging then waives (case 3). A deposit queued behind
+`lp_request_delay_seconds` is not timely rescue capital in any case: forced
+deleveraging is what resolves these states, and the request can be made again
+once it has. `Warning` blocks neither kind of request.
 
 A failed resolution is an expected terminal outcome, not a revert:
 
 ```text
 function fail_lp_request(request, executor, reason):
     if request.kind == Deposit:
-        reward = min(keeper_lp_resolve_reward, request.escrowed_amount)
+        reward = request.reward        # fixed at creation
         transfer reward from escrow to the executor
         deliver_or_hold(owner, remaining collateral escrow)    # §12.1
     else:
@@ -5971,6 +6170,9 @@ market.short_size = sum(size of live short positions)
 
 market.long_base  = sum(base_exposure of live long positions)
 market.short_base = sum(base_exposure of live short positions)
+
+side.funding_snapshot_sum = sum(size * funding_paid_snapshot of the side's live positions)
+side.borrow_snapshot_sum  = sum(risk_units * borrow_index_snapshot of the side's live positions)
 ```
 
 Opening adds exactly the exposure derived for the added size.
@@ -6234,6 +6436,54 @@ Expected execution failures are deliberately different: they commit the
 defined `Failed` result, keeper payment, refund, and record removal. Treating an
 expected failure as a revert would preserve a free retry and violate the order
 lifecycle.
+
+### 9.17 Settlement does not move the share price
+
+Marked vault NAV (§2.3) already counts what every open position would hand
+over or receive if it settled now. At an unchanged price and timestamp, an
+operation that settles existing claims therefore leaves marked NAV per share
+where it was, within the rounding of §2.3:
+
+```text
+for decrease, close, take-profit, stop-loss, liquidation, ADL,
+    an index checkpoint, and a claim or refund of cash already owed:
+
+    marked_vault_nav_after == marked_vault_nav_before
+```
+
+`marked_vault_nav` here is the figure an LP settlement computes, with every
+index accrued to the current time and every risk state re-evaluated (§7.17).
+The read-only `accounting_snapshot` does neither. It reads stored indices and
+stored states, so between checkpoints it trails the settlement figure by what
+has accrued since each market's last one.
+
+The exceptions are exactly the cases §2.3.2 lists, and each moves the price
+by the amount stated there and no more:
+
+- settling a position past bankruptcy lowers NAV by its shortfall, including
+  any liquidation reward LP equity had to fund (§3.9);
+- settling a position on a side that holds both winners and losers, whichever
+  of the two it is, raises NAV by the LP share of the closing fee the net
+  figure had not counted;
+- a close that charges less closing fee than the side figure assumed
+  (liquidation, ADL, or the per-position cap of §3.2) lowers NAV by the LP
+  share of the difference; and
+- a settlement that takes a side into or out of `HardCap` moves NAV by the
+  haircut on the profit still open on that side.
+
+New revenue is not a pre-existing claim and is not an exception: an opening
+fee raises NAV by its LP share when the position opens, and a
+recapitalization or an unsolicited transfer raises it by the amount received.
+
+An LP deposit or withdrawal changes NAV and share supply together. The value
+of each share held by the LPs who stay does not fall, and rises only by
+rounding.
+
+This is the property an LP request timed around another party's settlement
+would need to violate, and it is why §2.3 counts losses and accrued dues as
+well as profit. It is tested against a valuation that walks every position,
+which holds the contract's figure to the bounds of §2.3.2 in every state a
+random walk over the protocol reaches.
 
 ## 10. Configuration reference
 
@@ -7137,8 +7387,8 @@ an unpause that may never come.
 | Global and market checkpoints | Always run |
 
 `require LP requests are currently allowed` in §7.17 means `not paused`, and
-nothing else: a deposit is never gated on side risk state, and every other gate
-is evaluated when the request resolves. The vault's own pause and the
+nothing else: every other gate, the side risk states included, is evaluated
+when the request resolves. The vault's own pause and the
 protocol's pause both hold LP requests; a resolution attempted during either
 returns `NotReady` and changes nothing. An earlier revision failed pending
 requests during a vault pause instead, charging each deposit the resolve reward
@@ -7423,7 +7673,8 @@ The required events and the fields a consumer cannot do without:
 | `RiskStateChanged` | market, side, previous state, next state, PnL factor |
 | `RevenueDistributed` | source, collected amount, LP and protocol shares |
 | `PayoutDeferred` / `PayoutClaimed` | owner, amount — a payout or refund held under §12.1, and its later withdrawal |
-| `LpRequestCreated` / `LpRequestResolved` | request id, owner, kind, escrow, shares, assets, NAV used, reward |
+| `LpRequestCreated` / `LpRequestResolved` | request id, owner, kind, amount, reward; execute-after on creation; status and settled amount on resolution |
+| `DepositSettled` / `WithdrawalSettled` | owner, assets, shares, share supply and marked NAV after the settlement |
 | `ConfigurationProposed` / `ConfigurationApplied` | field, old value, new value, effective timestamp |
 | `PriceFeedProposed` / `PriceFeedChanged` | feed address, effective timestamp |
 | `ProposalCancelled` | which proposal: global, market, or price feed |
@@ -7503,8 +7754,10 @@ transaction's ledger time. The active-market registry bound of §5.1 is what
 keeps that loop inside a transaction budget.
 
 The cost is a liveness dependency across markets. A stale or missing price for
-**any** active market refuses every LP resolution until it returns, because a
-NAV that silently omitted a market would misprice every share. Positions in
+**any** active market with open exposure refuses every LP resolution until it
+returns, because a NAV that silently omitted a market would misprice every
+share. A market with no exposure contributes nothing at any price and is
+skipped. Positions in
 the other markets continue to trade and liquidate normally.
 
 #### 12.7.3 Failure behaviour, and what it costs
@@ -7634,7 +7887,20 @@ claims (§12.1). What is still trusted is the token's behaviour toward the vault
 itself: an issuer that freezes the vault's own balance halts every outgoing
 transfer the protocol makes.
 
-#### 12.8.5 What is genuinely guaranteed
+#### 12.8.5 Liquidations keep up, so side totals price a share
+
+LP shares are valued from side aggregates (§2.3), which equal a
+position-by-position valuation as long as no position has lost more than its
+own collateral. That holds while liquidation keeps up: a position is
+liquidatable at its maintenance requirement, any account may liquidate it,
+and the reward is paid first. If the price crosses the whole maintenance
+buffer before anyone does, the share price is too high by that position's
+shortfall until it is liquidated, and an LP withdrawal settled in that window
+is overpaid at the expense of the LPs who stay. §2.3.2 gives this case and
+the two smaller ones, and §2.3.3 the rules that avoid it and why they are
+worse.
+
+#### 12.8.6 What is genuinely guaranteed
 
 For contrast, these hold regardless of keeper behaviour, oracle availability,
 or market conditions, because they are properties of the arithmetic:
@@ -7647,8 +7913,8 @@ or market conditions, because they are properties of the arithmetic:
   pending amount reverts rather than being clamped;
 - no retroactive repricing (§9.6) — elapsed time is always charged at the rate
   that was in force;
-- exposure aggregate correctness (§9.7) — every aggregate equals the sum of
-  its records after each transition;
+- exposure aggregate correctness (§9.7) — every aggregate, the fee snapshot
+  sums included, equals the sum of its records after each transition;
 - single settlement (§9.14) — one action reaches a terminal state once and
   pays one reward; and
 - atomic reversion (§9.16) — an unexpected failure changes nothing.

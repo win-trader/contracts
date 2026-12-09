@@ -197,6 +197,8 @@ impl<'a> Settlement<'a> {
         );
         let negative = core::cmp::max(-raw_pnl, 0);
         let pending = crate::funding::pending_fees(env, ledger, &position, &market);
+        // Out of the side's snapshot sums until `finish` puts a survivor back.
+        funding::detach(env, &position, &mut market);
         let effective_collateral =
             risk::effective_collateral(env, position.stored_collateral, payable, &pending);
         let liquidation_threshold = core::cmp::max(
@@ -432,12 +434,13 @@ impl<'a> Settlement<'a> {
         );
 
         funding::verify_no_final_receiver_residue(self.env, self.ledger);
-        storage::save_market(self.env, &self.position.market, &self.market);
-        borrow::refresh_rate(self.env, self.ledger, physical_after);
         if self.survives {
             borrow::start_window(self.ledger, &mut self.position);
+            funding::attach(self.env, &self.position, &mut self.market);
             storage::save_position(self.env, &self.position);
         }
+        storage::save_market(self.env, &self.position.market, &self.market);
+        borrow::refresh_rate(self.env, self.ledger, physical_after);
 
         SettleHeader {
             position_id: self.position.id,

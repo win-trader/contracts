@@ -49,6 +49,10 @@ set -a; source deployments/mainnet-softlaunch.env; set +a
 NETWORK_KEY=mainnet bash scripts/deploy.sh   # builds with `make repro` (Docker); asks you to type MAINNET
 ```
 
+This build is for a fresh deployment only. Stored layouts changed (market
+sides gained the fee snapshot sums) and no migration ships with it, so an
+existing deployment, testnet included, is redeployed and not upgraded.
+
 Run `scripts/deploy.sh` directly: `make deploy-mainnet` first runs the host
 `make optimize`, which requires stellar CLI 27.0.0. The script verifies the
 WASM hashes, wiring, roles, and a price per market, then writes
@@ -103,8 +107,9 @@ Do not raise any limit before both of these are done:
 - The audit of the deployed commit is complete and its findings are resolved.
   The deployed commit differs from the one the auditor first read: the
   closing fee is a share of profit only, the minimum borrow charge is gone,
-  funding follows live skew, settlement needs the KEEPER role, deposits price
-  in trader losses, and withdrawals prepay their reward.
+  funding follows live skew, settlement needs the KEEPER role, LP shares are
+  priced on one marked value that counts trader losses and accrued fees, and
+  withdrawals prepay their reward.
 - The price feed has a defence against both sources moving together (K-1): a
   third-party provider, more publishers, or a bound on the move between
   consecutive prices. The two publishers also run on separate hosts by then.

@@ -191,6 +191,12 @@ pub struct MarketSide {
     pub base_exposure: i128,
     pub stored_collateral_total: i128,
     pub risk_units: i128,
+    /// Sum over the side's positions of `size * funding_paid_snapshot`.
+    /// `size_open_interest * pays_index` less this is the funding the side
+    /// has accrued and not yet paid (spec §4.4).
+    pub funding_snapshot_sum: i128,
+    /// Sum over the side's positions of `risk_units * borrow_index_snapshot`.
+    pub borrow_snapshot_sum: i128,
     pub risk_state: RiskState,
     pub hard_cap_payout_factor: i128,
     pub hard_cap_reference_pnl: i128,
@@ -203,6 +209,8 @@ impl MarketSide {
             base_exposure: 0,
             stored_collateral_total: 0,
             risk_units: 0,
+            funding_snapshot_sum: 0,
+            borrow_snapshot_sum: 0,
             risk_state: RiskState::Normal,
             hard_cap_payout_factor: crate::constants::INDEX_PRECISION,
             hard_cap_reference_pnl: 0,
@@ -344,11 +352,10 @@ pub struct AccountingSnapshot {
     pub cash_shortfall: i128,
     pub required_risk_backing: i128,
     pub free_lp_capital: i128,
+    /// What all LP shares are worth: cash LP equity plus what every open
+    /// position would hand over, less what it would be paid, if it settled
+    /// now. Prices deposits and withdrawals alike (spec §2.3).
     pub vault_nav: i128,
-    /// `vault_nav` plus the collectible unrealized losses of losing sides:
-    /// the price deposits pay, so a loss nobody has realized yet cannot be
-    /// bought at a discount (THREAT_MODEL T-12).
-    pub deposit_nav: i128,
     pub total_risk_units: i128,
     pub open_position_count: u64,
     pub restricted_side_count: u32,

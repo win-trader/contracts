@@ -16,7 +16,7 @@ use market_governor::MarketGovernorError;
 use position_manager::PositionManagerError;
 use request_router::RequestRouterError;
 use shared::constants::{DEFAULT_UPGRADE_TIMELOCK, ROLE_ORACLE, ROLE_PAUSER, ROLE_UPGRADER};
-use shared::{defaults, ActionOutcome, LpRequestStatus, PayerSide, RiskState, SettlementStatus};
+use shared::{defaults, ActionOutcome, LpRequestStatus, RiskState, SettlementStatus};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Symbol};
 use vault::VaultError;
 
