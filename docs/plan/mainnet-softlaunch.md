@@ -86,39 +86,52 @@ multisig accounts with no contract change. The pauser stays a single key: the
 kill switch has to work alone, and a pause cannot take funds. The keeper and
 the publishers stay single hot keys.
 
-After the deploy, for each cold role (2-of-3 shown; `ROLE` is the account,
-`S1`–`S3` the signers, e.g. two Ledgers and an offline backup):
+After the deploy, for each cold role (2-of-3 shown; `ROLE` is the account's
+address, `role` its key on the deploy machine, `S1`–`S3` the signers'
+addresses, e.g. two Ledgers and an offline backup):
 
 ```bash
-# 1. Add the signers. The master key still signs alone here.
-for s in $S1 $S2 $S3; do
-  stellar tx new set-options --source-account ROLE --signer $s --signer-weight 1 --network mainnet
-done
-# 2. Require two signatures for everything, and retire the master key in the
-#    same transaction: from here only the signers can act.
-stellar tx new set-options --source-account ROLE \
-  --low-threshold 2 --med-threshold 2 --high-threshold 2 --master-weight 0 --network mainnet
+# 1. The role's own key adds the signers and requires a weight of two for
+#    everything. It keeps a weight of two itself, so it still works alone.
+stellar tx new set-options --source-account role --signer $S1 --signer-weight 1 --network mainnet
+stellar tx new set-options --source-account role --signer $S2 --signer-weight 1 --network mainnet
+stellar tx new set-options --source-account role --signer $S3 --signer-weight 1 \
+  --master-weight 2 --low-threshold 2 --med-threshold 2 --high-threshold 2 --network mainnet
+
+# 2. Two of the signers retire the role's own key. The role's key does not
+#    sign this, so it only goes through if the signers really can sign.
+stellar tx new set-options --source-account $ROLE --master-weight 0 --build-only --network mainnet > tx.xdr
+stellar tx sign --sign-with-ledger --network mainnet < tx.xdr > tx1.xdr    # signer 1
+stellar tx sign --sign-with-key s2 --network mainnet < tx1.xdr > tx2.xdr   # signer 2
+stellar tx send --network mainnet < tx2.xdr
 ```
 
-Check the account on Horizon (`/accounts/ROLE`: three signers of weight 1,
-thresholds 2, master weight 0) before moving on to the next role. A mistake in step 2 locks the account for good, so do it on
-testnet first with the same commands.
+Until step 2 lands the role's own key can undo everything, so a wrong signer
+address cannot lock the account. Check the account on Horizon
+(`/accounts/ROLE`: three signers of weight 1, thresholds 2, the account's own
+key at weight 0), then have the third signer sign something with one of the
+other two, and delete the role's key from the deploy machine.
 
 To act as a multisig role, build the transaction, simulate it (which adds the
-Soroban resources and fee), let each signer sign the envelope, then submit:
+Soroban resources and fee), let two signers sign the envelope, then submit:
 
 ```bash
-stellar contract invoke --source-account ROLE --build-only --network mainnet \
+stellar contract invoke --source-account $ROLE --build-only --network mainnet \
   --id <contract> -- <function> ... \
-  | stellar tx simulate --network mainnet > tx.xdr
+  | stellar tx simulate --source-account $ROLE --network mainnet > tx.xdr
 stellar tx sign --sign-with-ledger --network mainnet < tx.xdr > tx1.xdr   # signer 1
 stellar tx sign --sign-with-key s2 --network mainnet < tx1.xdr > tx2.xdr  # signer 2
 stellar tx send --network mainnet < tx2.xdr
 ```
 
 The role is the transaction source, so the envelope signatures authorize the
-call. A built transaction expires with its time bounds; collect the
-signatures within a few minutes, or rebuild.
+call. Sign with exactly two: one signature is refused (`TxBadAuth`), and so is
+a third (`TxBadAuthExtra`). A built transaction expires with its time bounds;
+collect the signatures within a few minutes, or rebuild.
+
+Both sequences were run on testnet with stellar CLI 27.0.0 and throwaway keys:
+the setup, the retirement signed by two signers, and a contract call signed
+by the third signer and the first.
 
 ## Deploy
 
