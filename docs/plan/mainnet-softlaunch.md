@@ -138,8 +138,13 @@ by the third signer and the first.
 ```bash
 cd contracts
 set -a; source deployments/mainnet-softlaunch.env; set +a
+export RPC_URL='https://...'                 # optional: a provider URL with an API key; never commit it
 NETWORK_KEY=mainnet bash scripts/deploy.sh   # builds with `make repro` (Docker); asks you to type MAINNET
 ```
+
+The services read the same variable: `RPC_URL` in the environment of the
+keeper, the indexer and the publishers replaces the public endpoint from
+`@win-trader/config`. The app's browser bundle always uses the public one.
 
 This build is for a fresh deployment only. Stored layouts changed (market
 sides gained the fee snapshot sums) and no migration ships with it, so an
