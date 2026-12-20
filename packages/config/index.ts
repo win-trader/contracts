@@ -95,6 +95,7 @@ export function getNetworkConfig(network: Network): NetworkConfig {
 
 /** The network env a binding client needs (`@win-trader/protocol-clients`). */
 export interface NetworkEnv {
+  /** `RPC_URL` from the environment when set, else the network's `rpcUrl`. */
   rpcUrl: string;
   networkPassphrase: string;
 }
@@ -118,6 +119,12 @@ export interface ResolveNetworkOptions {
  * the required contract addresses are populated, and hand back a ready
  * `NetworkEnv`. Replaces the resolve→validate→build dance each service used to
  * hand-roll with its own (inconsistent) `NETWORK` default.
+ *
+ * `RPC_URL` in the environment replaces the registry's `rpcUrl` in the
+ * returned `env`. The registry's URL ships in this public package and in the
+ * app's browser bundle, so it has to be an endpoint anyone may use; a service
+ * with a provider key in its URL sets `RPC_URL` and keeps that key off npm.
+ * `config.rpcUrl` is left as published.
  */
 export function resolveNetwork(opts: ResolveNetworkOptions = {}): ResolvedNetwork {
   const network = opts.network ?? ((process.env.NETWORK as Network) || "local");
@@ -135,7 +142,10 @@ export function resolveNetwork(opts: ResolveNetworkOptions = {}): ResolvedNetwor
   return {
     network,
     config: networkConfig,
-    env: { rpcUrl: networkConfig.rpcUrl, networkPassphrase: networkConfig.networkPassphrase },
+    env: {
+      rpcUrl: process.env.RPC_URL || networkConfig.rpcUrl,
+      networkPassphrase: networkConfig.networkPassphrase,
+    },
   };
 }
 

@@ -86,7 +86,7 @@
     }
   },
   "mainnet": {
-    "rpcUrl": "https://soroban.stellar.org",
+    "rpcUrl": "https://soroban-rpc.mainnet.stellar.gateway.fm",
     "networkPassphrase": "Public Global Stellar Network ; September 2015",
     "tickers": [
       "BTCUSD",

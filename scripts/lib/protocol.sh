@@ -32,7 +32,7 @@ case "$NETWORK_KEY" in
     LP_REQUEST_DELAY="${LP_REQUEST_DELAY:-3600}"
     ;;
   mainnet)
-    RPC_URL="${RPC_URL:-https://soroban.stellar.org}"
+    RPC_URL="${RPC_URL:-https://soroban-rpc.mainnet.stellar.gateway.fm}"
     NETWORK_PASSPHRASE="${NETWORK_PASSPHRASE:-Public Global Stellar Network ; September 2015}"
     LP_REQUEST_DELAY="${LP_REQUEST_DELAY:-86400}"
     ;;
