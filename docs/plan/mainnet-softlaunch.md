@@ -54,6 +54,19 @@ and every other rewarded call earns about 0.16 XLM. Above roughly $0.15 per
 XLM an open costs the keeper more than its reward; an open and its close
 together stay profitable up to roughly $0.29.
 
+### Mainnet deployment, 2026-12-20
+
+Deployed from the `v0.4.1` contract source with the parameters in
+`mainnet-softlaunch.env`; addresses are in
+[`deployments/mainnet.json`](../../deployments/mainnet.json) and ship in
+`@win-trader/config` 0.4.2. The code hash of all six contracts on chain
+equals the `v0.4.1` hash recorded in `docs/audit/README.md`. The deploy cost
+the admin account 335 XLM in fees and rent, against 216 XLM for the same
+deploy on testnet; fund the admin with 400 XLM or more.
+
+Deployed with stellar CLI 28.1.0, which no longer accepts
+`keys generate --no-fund`; `provision-keys.sh` was changed accordingly.
+
 ## Accounts
 
 Ten accounts, each a separate key, all funded with XLM:
@@ -138,9 +151,13 @@ by the third signer and the first.
 ```bash
 cd contracts
 set -a; source deployments/mainnet-softlaunch.env; set +a
-export RPC_URL='https://...'                 # optional: a provider URL with an API key; never commit it
 NETWORK_KEY=mainnet bash scripts/deploy.sh   # builds with `make repro` (Docker); asks you to type MAINNET
 ```
+
+To deploy through a provider whose URL carries an API key, put
+`RPC_URL=https://...` in the git-ignored `.env.mainnet`, next to the keys.
+`deploy.sh`, `add-market.sh` and `upgrade.sh` read it from there; `RPC_URL` in
+the environment wins, and with neither the public endpoint is used.
 
 The services read the same variable: `RPC_URL` in the environment of the
 keeper, the indexer and the publishers replaces the public endpoint from
