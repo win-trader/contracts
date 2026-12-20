@@ -8,32 +8,32 @@
   ],
   "contracts": {
     "vault": {
-      "address": "",
-      "startLedger": 0
+      "address": "CBLTC3HBXK2RTTW2VZ2YOD3J4EG32RY3GSMDLMCC3KL3HWFB6XLELKG4",
+      "startLedger": 66099991
     },
     "requestRouter": {
-      "address": "",
-      "startLedger": 0
+      "address": "CDHDQK6BAYBFF7C5XVAXZZ4GLT6KCUKPLYJI5ZK53MVLGYVNANOI4CEL",
+      "startLedger": 66099995
     },
     "positionManager": {
-      "address": "",
-      "startLedger": 0
+      "address": "CA4UBK5YVGK2PATR7XZY4WVSY6OV2KNZ2N6C7JMSGX6QVDWWKJDDJPKM",
+      "startLedger": 66099984
     },
     "configManager": {
-      "address": "",
-      "startLedger": 0
+      "address": "CCCM35AHYSTDGGDBHJTOOZD7Y4KDJJNVKEGPQXPJMFKLAXMTVQENCCVF",
+      "startLedger": 66099978
     },
     "oracleRouter": {
-      "address": "",
-      "startLedger": 0
+      "address": "CA2CFAV4US5TF3MMO6OE3BFTVYNV4G7PIQDCU43CENAGTY36MEQEPHTI",
+      "startLedger": 66099981
     },
     "mockToken": {
       "address": "",
       "startLedger": 0
     },
     "governor": {
-      "address": "",
-      "startLedger": 0
+      "address": "CBFDJDERGZMK44NJTK4MKLNXFVWARF56A6OGFZOCFCIEXKMFM3S3VJ5L",
+      "startLedger": 66099988
     }
   }
 }

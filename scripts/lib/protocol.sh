@@ -20,6 +20,16 @@ fi
 ADDRESSES_FILE="${ADDRESSES_FILE:-$ROOT/packages/config/addresses.json}"
 NETWORK_KEY="${NETWORK_KEY:-local}"
 
+# A provider URL with an API key is a secret: it goes in the git-ignored
+# .env.<network> as `RPC_URL=...`, next to the keys, and never in a committed
+# file. RPC_URL in the environment wins; unset or empty in both places, the
+# network's public default below applies.
+_rpc_env_file="${ENV_FILE:-$ROOT/.env.${NETWORK_KEY}}"
+if [[ -z "${RPC_URL:-}" && -f "$_rpc_env_file" ]]; then
+  RPC_URL=$(grep -E '^RPC_URL=' "$_rpc_env_file" | tail -n 1 | cut -d= -f2- | tr -d "\r\"'" || true)
+fi
+unset _rpc_env_file
+
 case "$NETWORK_KEY" in
   local)
     RPC_URL="${RPC_URL:-http://localhost:8000/soroban/rpc}"

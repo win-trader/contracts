@@ -66,9 +66,10 @@ ensure_key() {
     echo "✓ $name already exists" >&2
   else
     echo "+ generating $name" >&2
-    # --no-fund: we fund explicitly below so the loop is uniform across
-    # networks (and so a flaky friendbot fails LOUDLY rather than silently).
-    stellar keys generate --no-fund "$name" >/dev/null
+    # `generate` creates the key and funds nothing (stellar CLI 22 and later;
+    # the old --no-fund flag is gone in 28). Funding happens below, so the
+    # loop is the same on every network.
+    stellar keys generate "$name" >/dev/null
   fi
   stellar keys address "$name"
 }
